@@ -2,6 +2,7 @@ const mongoose = require("mongoose");
 const { z } = require("zod");
 const Review = require("../models/Review");
 const Shop = require("../models/Shop");
+const Order = require("../models/Order");
 const parsePagination = require("../utils/pagination");
 const { notifyNewReview } = require("../utils/alertNotifications");
 
@@ -73,9 +74,40 @@ async function recalcShopRating(shopId) {
   });
 }
 
+// --- The review gate ----------------------------------------------------
+// May this customer write a NEW review for this shop? Only after a real
+// experience there:
+//   - an order there was COMPLETED (they got the goods), or
+//   - an order there was CANCELLED BY THE SHOP ("accepted, then said sold
+//     out"). That's exactly what other customers want to know about.
+//
+// What does NOT count, and why:
+//   - a pending or in-progress order: nothing has happened yet;
+//   - an order the CUSTOMER cancelled: otherwise anyone could place an order
+//     and cancel it a second later just to unlock a review, and fake accounts
+//     could flood a shop (or a competitor) with ratings. Ratings decide Top
+//     Stores on the Home page, so this matters;
+//   - an order an ADMIN cancelled: that's moderation, not the shop's doing;
+//   - a cancellation from before Step 19.2, when we didn't record who
+//     cancelled (cancelledBy is null, "unknown").
+//
+// One small query. The {customer, createdAt} index on Order narrows it to this
+// customer's few orders first.
+async function canReviewShop(customerId, shopId) {
+  const order = await Order.exists({
+    customer: customerId,
+    shop: shopId,
+    $or: [{ status: "completed" }, { status: "cancelled", cancelledBy: "seller" }],
+  });
+  return order !== null;
+}
+
 // POST /api/shops/:shopId/reviews
 // Protected: a logged-in CUSTOMER only (auth + requireRole("customer") run first,
 // in the route). Creates one review for one shop and refreshes the shop's rating.
+//
+// The order of the checks: 400 bad id → 404 no such (open) shop → 400 bad body
+// → 403 review_not_allowed (the gate) → 409 already reviewed.
 async function createReview(req, res, next) {
   // 1. Guard the shop id from the URL FIRST (else findById would throw a
   //    CastError on junk like "abc"). A malformed id is a 400.
@@ -98,6 +130,17 @@ async function createReview(req, res, next) {
     return next({ status: 400, message });
   }
   const data = result.data;
+
+  // 3b. THE GATE (see canReviewShop above). A 403 with a code, so the app can
+  //     show its own text ("Order from this shop to review it"). The rule only
+  //     guards NEW reviews: editing or deleting an existing one is unchanged.
+  if (!(await canReviewShop(req.user.id, shop._id))) {
+    return next({
+      status: 403,
+      code: "review_not_allowed",
+      message: "You can review a shop after an order there is completed, or cancelled by the shop",
+    });
+  }
 
   // 4. Create the review. CRITICAL: author comes from the verified token
   //    (req.user.id), and shop from the URL — never the body. The unique
@@ -171,6 +214,39 @@ async function listShopReviews(req, res, next) {
     .populate("author", "name");
 
   res.json({ reviews, page, limit, total });
+}
+
+// GET /api/shops/:shopId/reviews/mine
+// Protected: a logged-in CUSTOMER only. Tells the shop page what to show in its
+// review box for THIS customer, in one call:
+//   { eligible: true|false, review: <my review> | null }
+//   - review is set      → show it with "Edit" / "Delete"
+//   - eligible, no review → show "Write a review"
+//   - neither            → a hint: "Order from this shop to review it"
+// `eligible` is the same gate POST uses (canReviewShop), so the app never shows a
+// "Write" button that would be refused. (It can be true while a review already
+// exists; the review wins, because there's one review per customer per shop.)
+async function getMyReview(req, res, next) {
+  // 1. Guard the shop id, same message as the other review routes.
+  if (!mongoose.Types.ObjectId.isValid(req.params.shopId)) {
+    return next({ status: 400, message: "Invalid shop id" });
+  }
+
+  // 2. The same visibility rule as writing a review: a missing or closed shop
+  //    is a 404.
+  const shop = await Shop.findById(req.params.shopId);
+  if (!shop || !shop.isActive) {
+    return next({ status: 404, message: "Shop not found" });
+  }
+
+  // 3. Both questions at once; neither needs the other's answer. The author is
+  //    populated with their NAME only, like the public list.
+  const [review, eligible] = await Promise.all([
+    Review.findOne({ author: req.user.id, shop: shop._id }).populate("author", "name"),
+    canReviewShop(req.user.id, shop._id),
+  ]);
+
+  res.json({ eligible, review });
 }
 
 // PATCH /api/reviews/:id
@@ -256,6 +332,7 @@ module.exports = {
   recalcShopRating,
   createReview,
   listShopReviews,
+  getMyReview,
   updateReview,
   deleteReview,
 };

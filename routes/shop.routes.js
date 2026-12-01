@@ -17,6 +17,7 @@ const {
 const {
   createReview,
   listShopReviews,
+  getMyReview,
 } = require("../controllers/review.controller");
 const { listShopOffers } = require("../controllers/offer.controller");
 
@@ -38,6 +39,18 @@ router.get("/:shopId/products", asyncHandler(listShopProducts));
 // A shop's reviews, newest first (each with the author's NAME only). Public, and
 // another two-segment path that never clashes with GET /:id.
 router.get("/:shopId/reviews", asyncHandler(listShopReviews));
+
+// The logged-in customer's own review of this shop, and whether they may write
+// one ({ eligible, review }), so the shop page knows which review box to show.
+// Customers only. Three segments, so it can't collide with GET /:id or with the
+// public GET /:shopId/reviews just above.
+router.get(
+  "/:shopId/reviews/mine",
+  auth,
+  requireRole("customer"),
+  asyncHandler(getMyReview)
+);
+
 // A shop's current offers (switched on, not ended), newest first. Public, and
 // two segments again, so no clash with GET /:id.
 router.get("/:shopId/offers", asyncHandler(listShopOffers));

@@ -175,6 +175,34 @@ async function main() {
   const customerToken = tokenFor(customer);
   const customer2Token = tokenFor(customer2);
 
+  // Step 19.4: a customer may only review a shop after an order there was
+  // completed (or cancelled by the shop). Sections that test something ELSE
+  // about reviews (ratings, alerts, muting, the admin list) use this to give
+  // the customer such an order, written straight to the database. They delete
+  // it again right after posting the review (see dropOrders), so every order
+  // count later in this file stays exactly as it was. The gate itself is
+  // tested properly in "Review gate: only after a real order".
+  const completedOrderFor = (customerId, shopId) =>
+    Order.create({
+      customer: customerId,
+      shop: shopId,
+      items: [
+        {
+          listing: new mongoose.Types.ObjectId(),
+          product: new mongoose.Types.ObjectId(),
+          productName: "Review pass",
+          productNameAr: "تقييم",
+          priceAtOrder: 1,
+          quantity: 1,
+        },
+      ],
+      subtotal: 1,
+      total: 1,
+      contactPhone: "0599",
+      status: "completed",
+    });
+  const dropOrders = (...orders) => Order.deleteMany({ _id: { $in: orders.map((o) => o._id) } });
+
   // Start the real app on a random free port.
   const server = await new Promise((resolve) => {
     const s = app.listen(0, () => resolve(s));
@@ -1681,6 +1709,12 @@ async function main() {
     });
     check("missing rating → 400", r.status === 400);
 
+    // Both customers have bought from shop A, so they may review it (Step 19.4).
+    const step7Passes = [
+      await completedOrderFor(customer._id, shopA._id),
+      await completedOrderFor(customer2._id, shopA._id),
+    ];
+
     // Customer 1 posts a valid 5-star review on shop A.
     r = await req("POST", `/api/shops/${shopA.id}/reviews`, {
       token: customerToken,
@@ -1714,6 +1748,7 @@ async function main() {
     r = await req("GET", `/api/shops/${shopA.id}`);
     check("two reviews → ratingCount 2", r.body?.shop?.ratingCount === 2);
     check("two reviews (5,2) → ratingAvg 3.5", r.body?.shop?.ratingAvg === 3.5);
+    await dropOrders(...step7Passes);
 
     // ============ Reviews: GET /api/shops/:shopId/reviews ============
     console.log("\nGET /api/shops/:shopId/reviews");
@@ -4438,6 +4473,10 @@ async function main() {
     console.log("\nGET /api/admin/reviews (every review in the marketplace)");
     const reviewsUrl = "/api/admin/reviews";
 
+    const adminReviewPasses = [
+      await completedOrderFor(customer._id, statsShopA._id),
+      await completedOrderFor(customer2._id, statsShopA._id),
+    ];
     r = await req("POST", `/api/shops/${statsShopA._id}/reviews`, {
       token: customerToken,
       body: { rating: 2, comment: "Prices were wrong ZZFLAG" },
@@ -4449,6 +4488,7 @@ async function main() {
       body: { rating: 5, comment: "Great service" },
     });
     check("(setup) …and a 5-star one, on the same shop", r.status === 201);
+    await dropOrders(...adminReviewPasses);
 
     r = await req("GET", reviewsUrl, { token: dashToken });
     check("a seller → 403", r.status === 403);
@@ -4829,7 +4869,9 @@ async function main() {
 
     console.log("\nNew review alerts (to the shop's owner)");
 
+    const alertReviewPass = await completedOrderFor(aCustomer._id, aShop._id);
     r = await req("POST", `/api/shops/${aShop._id}/reviews`, { token: aCustomerToken, body: { rating: 4, comment: "Good sugar" } });
+    await dropOrders(alertReviewPass);
     check("a customer reviews the shop → 201", r.status === 201);
     const aReviewId = r.body?.review?._id;
     r = await alerts(aSellerToken);
@@ -5270,7 +5312,9 @@ async function main() {
     check("a price drop alerts only the customer who didn't mute alerts", (await countOf(mOther, "alert")) === 1 && (await countOf(mCustomer, "alert")) === 0);
 
     await patchMe(mSellerToken, { notificationPrefs: { alerts: false } });
+    const muteReviewPass = await completedOrderFor(mCustomer._id, mShop._id);
     r = await req("POST", `/api/shops/${mShop._id}/reviews`, { token: mCustomerToken, body: { rating: 5 } });
+    await dropOrders(muteReviewPass);
     check("a seller who muted alerts gets no new_review", r.status === 201 && (await countOf(mSeller, "alert")) === 0);
 
     console.log("\nWhat can't be muted still arrives");
@@ -5591,6 +5635,129 @@ async function main() {
       "the reply is the old shape plus nextActions, nothing else changed",
       replyKeys === Object.keys(plainOrder).sort().join() && "nextActions" in (r.body?.order || {})
     );
+
+    // ============ Review gate: only after a real order ============
+    // Step 19.4. A customer may write a review for a shop only after an order
+    // there was COMPLETED, or CANCELLED BY THE SHOP (a real experience worth
+    // telling others about). An order they cancelled themselves doesn't count:
+    // otherwise anyone could place and cancel an order just to unlock a review.
+    console.log("\nReview gate: only after a real order");
+
+    const gateCustomer = await User.create({ name: "Gate Customer", email: "gate@test.com", passwordHash: "x", role: "customer" });
+    const gateCustomer2 = await User.create({ name: "Gate Customer Two", email: "gate2@test.com", passwordHash: "x", role: "customer" });
+    const gateToken = tokenFor(gateCustomer);
+    const gate2Token = tokenFor(gateCustomer2);
+    const gateShop = await Shop.create({ owner: raceSeller._id, name: "Gate Shop", phone: "93" });
+    const gateClosedShop = await Shop.create({ owner: raceSeller._id, name: "Gate Closed", phone: "94", isActive: false });
+    const gateListing = await Listing.create({ shop: gateShop._id, product: raceProduct._id, price: 15 });
+
+    const gateCheckout = async (token, listing) => {
+      await req("POST", "/api/cart/items", { token, body: { listing: listing.id, quantity: 1 } });
+      const placed = await req("POST", "/api/orders", { token, body: { contactPhone: "0599" } });
+      return placed.body?.orders?.[0];
+    };
+    const postGateReview = (token, shop, body = { rating: 4, comment: "Fair prices" }) =>
+      req("POST", `/api/shops/${shop._id}/reviews`, { token, body });
+    const myGateReview = (token, shopId) => req("GET", `/api/shops/${shopId}/reviews/mine`, { token });
+    const isRefused = (res) => res.status === 403 && res.body?.code === "review_not_allowed";
+
+    r = await postGateReview(gateToken, gateShop);
+    check("no order at this shop → 403 review_not_allowed", isRefused(r));
+    check(
+      "...explaining what unlocks it",
+      r.body?.error === "You can review a shop after an order there is completed, or cancelled by the shop"
+    );
+    r = await myGateReview(gateToken, gateShop._id);
+    check("GET .../reviews/mine → not eligible, no review yet", r.status === 200 && r.body?.eligible === false && r.body?.review === null);
+
+    // The body is still checked first: a bad rating is a 400, whoever sends it.
+    r = await postGateReview(gateToken, gateShop, { rating: 9 });
+    check("a bad rating is still a 400 (checked before the gate)", r.status === 400);
+
+    let gateOrder = await gateCheckout(gateToken, gateListing);
+    r = await postGateReview(gateToken, gateShop);
+    check("a PENDING order doesn't unlock it", isRefused(r));
+
+    await req("PATCH", `/api/orders/${gateOrder?._id}/status`, { token: gateToken, body: { status: "cancelled" } });
+    r = await postGateReview(gateToken, gateShop);
+    check("an order the CUSTOMER cancelled doesn't unlock it", isRefused(r));
+
+    gateOrder = await gateCheckout(gateToken, gateListing);
+    await moveOrder(gateOrder?._id, adminToken, "cancelled");
+    r = await postGateReview(gateToken, gateShop);
+    check("an order an ADMIN cancelled doesn't unlock it", isRefused(r));
+
+    // Cancelled before Step 19.2: nobody knows who cancelled it (null).
+    await Order.collection.insertOne({
+      customer: gateCustomer._id,
+      shop: gateShop._id,
+      items: [raceLine],
+      subtotal: 12,
+      total: 12,
+      contactPhone: "0599",
+      status: "cancelled",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    r = await postGateReview(gateToken, gateShop);
+    check("an old cancelled order (who cancelled is unknown) doesn't unlock it", isRefused(r));
+
+    // A completed order at ANOTHER shop unlocks that shop, not this one.
+    gateOrder = await gateCheckout(gateToken, raceListing);
+    for (const step of ["accepted", "ready", "completed"]) await moveOrder(gateOrder?._id, raceSellerToken, step);
+    r = await postGateReview(gateToken, gateShop);
+    check("a completed order at a DIFFERENT shop doesn't unlock this one", isRefused(r));
+    r = await myGateReview(gateToken, gateShop._id);
+    check("...and /mine still says not eligible", r.body?.eligible === false);
+
+    // The shop cancels: a real experience, so it counts.
+    gateOrder = await gateCheckout(gateToken, gateListing);
+    await moveOrder(gateOrder?._id, raceSellerToken, "accepted");
+    await moveOrder(gateOrder?._id, raceSellerToken, "cancelled");
+    r = await myGateReview(gateToken, gateShop._id);
+    check("after the SHOP cancelled an order → /mine says eligible", r.body?.eligible === true && r.body?.review === null);
+    r = await postGateReview(gateToken, gateShop, { rating: 1, comment: "Accepted, then said sold out" });
+    check("...and the review is accepted → 201", r.status === 201 && r.body?.review?.rating === 1);
+    const gateReviewId = r.body?.review?._id;
+
+    r = await myGateReview(gateToken, gateShop._id);
+    check(
+      "/mine now returns MY review (with my name, no email)",
+      r.body?.review?._id === gateReviewId && r.body?.review?.author?.name === "Gate Customer" && r.body?.review?.author?.email === undefined
+    );
+    r = await req("PATCH", `/api/reviews/${gateReviewId}`, { token: gateToken, body: { rating: 2 } });
+    check("editing my review still works as before → 200", r.status === 200 && r.body?.review?.rating === 2);
+    r = await postGateReview(gateToken, gateShop);
+    check("a second review on the same shop → still 409", r.status === 409);
+
+    // A completed order counts too.
+    gateOrder = await gateCheckout(gate2Token, gateListing);
+    for (const step of ["accepted", "ready", "completed"]) await moveOrder(gateOrder?._id, raceSellerToken, step);
+    r = await postGateReview(gate2Token, gateShop, { rating: 5 });
+    check("after a COMPLETED order → 201", r.status === 201);
+
+    // A review written before the gate existed stays, and can still be edited.
+    const oldReview = await Review.create({ author: gateCustomer2._id, shop: raceShop._id, rating: 3 });
+    r = await req("PATCH", `/api/reviews/${oldReview._id}`, { token: gate2Token, body: { rating: 4 } });
+    check("a review from before the gate can still be edited (the gate is for NEW reviews)", r.status === 200);
+
+    // Who may ask /mine, and about what.
+    r = await req("GET", `/api/shops/${gateShop._id}/reviews/mine`);
+    check("/mine with no token → 401", r.status === 401);
+    r = await myGateReview(raceSellerToken, gateShop._id);
+    check("/mine as a seller → 403 (customers only)", r.status === 403);
+    r = await myGateReview(adminToken, gateShop._id);
+    check("/mine as an admin → 403", r.status === 403);
+    r = await myGateReview(gateToken, "abc");
+    check("/mine with a bad shop id → 400", r.status === 400 && r.body?.error === "Invalid shop id");
+    r = await myGateReview(gateToken, FAKE_ID);
+    check("/mine for an unknown shop → 404", r.status === 404);
+    r = await myGateReview(gateToken, gateClosedShop._id);
+    check("/mine for a closed shop → 404 (same as writing one)", r.status === 404);
+
+    // The public list is unchanged: still open to everyone.
+    r = await req("GET", `/api/shops/${gateShop._id}/reviews`);
+    check("the public review list still works, no token needed", r.status === 200 && r.body?.total === 2);
 
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
