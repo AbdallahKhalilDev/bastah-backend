@@ -1,7 +1,7 @@
 const Cart = require("../models/Cart");
 const Product = require("../models/Product");
 const { notify } = require("./notify");
-const { priceDrop, backInStock, newReview } = require("./notificationMessages");
+const { priceDrop, backInStock, newReview, reviewReply } = require("./notificationMessages");
 
 // WHO gets an ALERT, and when. Like utils/orderNotifications.js, the
 // controllers call these AFTER saving their change, one line each, and neither
@@ -67,4 +67,17 @@ async function notifyNewReview(shop, review, actorId) {
   });
 }
 
-module.exports = { notifyListingChanged, notifyNewReview };
+// After a shop's owner replies to a review for the FIRST time: tell the
+// review's author. (Editing the reply doesn't notify; the controller decides.)
+// A customer who muted alerts isn't told; notify() takes care of that.
+async function notifyReviewReply(shop, review, actorId) {
+  await notify({
+    recipients: [review.author._id || review.author],
+    event: "review_reply",
+    message: reviewReply(shop.name),
+    link: { shop: shop._id },
+    actorId,
+  });
+}
+
+module.exports = { notifyListingChanged, notifyNewReview, notifyReviewReply };

@@ -4,7 +4,7 @@ const Review = require("../models/Review");
 const Shop = require("../models/Shop");
 const Order = require("../models/Order");
 const parsePagination = require("../utils/pagination");
-const { notifyNewReview } = require("../utils/alertNotifications");
+const { notifyNewReview, notifyReviewReply } = require("../utils/alertNotifications");
 
 // --- Input validation ---------------------------------------------------
 // A WHITELIST for creating a review. Only these two keys are accepted; zod strips
@@ -34,6 +34,19 @@ const updateReviewSchema = z.object({
     .max(5, "Rating must be at most 5")
     .optional(),
   comment: z.string().optional(),
+});
+
+// Notice too that NEITHER whitelist has `reply`. A customer can't write or
+// change the shop's reply through their own review: zod strips it.
+
+// The shop's reply: one text field. `.trim()` runs first, so a reply of only
+// spaces counts as empty.
+const replySchema = z.object({
+  text: z
+    .string({ error: "Reply text is required" })
+    .trim()
+    .min(1, "Reply text is required")
+    .max(1000, "A reply can be at most 1000 characters"),
 });
 
 // --- The shared rating helper -------------------------------------------
@@ -328,6 +341,113 @@ async function deleteReview(req, res, next) {
   res.json({ message: "Review deleted" });
 }
 
+// --- Shop replies (Step 19.5) -------------------------------------------
+// A shop may answer a review once, in public. Who may do what, and why:
+//   - WRITE / EDIT: only the owner of the reviewed shop. Not an admin: a reply
+//     speaks FOR the shop, and an admin isn't the shop.
+//   - REMOVE: the owner, or an admin (moderation, like deleting a review).
+//   - A shop an admin LOCKED can't write new words until it's unlocked, but its
+//     owner may still remove their own reply (taking words down never hurts).
+//
+// Saving uses `{ timestamps: false }`. Otherwise Mongoose would move the
+// REVIEW's updatedAt, and the customer's review would look "edited" when it
+// was the shop that wrote something.
+
+// Loads a review and checks the caller owns the reviewed shop. Returns
+// { problem } (an error for next()) or { review, shop }. Shared by both
+// handlers so "who is the owner" is decided in one place.
+async function loadReviewForOwner(req) {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return { problem: { status: 400, message: "Invalid review id" } };
+  }
+  const review = await Review.findById(req.params.id);
+  if (!review) {
+    return { problem: { status: 404, message: "Review not found" } };
+  }
+  const shop = await Shop.findById(review.shop);
+  if (!shop) {
+    return { problem: { status: 404, message: "Shop not found" } };
+  }
+  return { review, shop };
+}
+
+function isShopOwner(shop, user) {
+  return shop.owner.toString() === user.id;
+}
+
+// PATCH /api/reviews/:id/reply
+// Protected: a SELLER only (auth + requireRole("seller") in the route). Writes
+// the shop's reply, or replaces it if there is one. Body: { text }.
+// Order of the checks: 400 bad id → 404 → 403 not your shop → 403 shop_locked
+// → 400 bad text.
+async function setReply(req, res, next) {
+  const { problem, review, shop } = await loadReviewForOwner(req);
+  if (problem) {
+    return next(problem);
+  }
+
+  if (!isShopOwner(shop, req.user)) {
+    return next({ status: 403, message: "Forbidden" });
+  }
+
+  // The same code and wording as everywhere else a locked shop is refused.
+  if (shop.lock) {
+    return next({
+      status: 403,
+      code: "shop_locked",
+      message: `This shop was closed by an admin: ${shop.lock.reason}`,
+    });
+  }
+
+  const result = replySchema.safeParse(req.body);
+  if (!result.success) {
+    return next({ status: 400, message: result.error.issues[0].message });
+  }
+
+  // First reply, or an edit? Remember BEFORE changing it: only the first one
+  // tells the customer.
+  const isFirstReply = !review.reply;
+  const now = new Date();
+  review.reply = {
+    text: result.data.text,
+    createdAt: isFirstReply ? now : review.reply.createdAt,
+    updatedAt: now,
+  };
+  await review.save({ timestamps: false });
+
+  if (isFirstReply) {
+    // Never throws, and skips a customer who muted alerts.
+    await notifyReviewReply(shop, review, req.user.id);
+  }
+
+  // The same author view as the public list: name only.
+  await review.populate("author", "name");
+  res.json({ review });
+}
+
+// DELETE /api/reviews/:id/reply
+// Protected: a SELLER or an ADMIN (requireRole in the route). Removes the
+// shop's reply. Answers 200 even when there was no reply (nothing to do), like
+// removing a cart line, so a double tap is harmless.
+async function deleteReply(req, res, next) {
+  const { problem, review, shop } = await loadReviewForOwner(req);
+  if (problem) {
+    return next(problem);
+  }
+
+  if (req.user.role !== "admin" && !isShopOwner(shop, req.user)) {
+    return next({ status: 403, message: "Forbidden" });
+  }
+
+  if (review.reply) {
+    review.reply = null;
+    await review.save({ timestamps: false });
+  }
+
+  await review.populate("author", "name");
+  res.json({ review });
+}
+
 module.exports = {
   recalcShopRating,
   createReview,
@@ -335,4 +455,6 @@ module.exports = {
   getMyReview,
   updateReview,
   deleteReview,
+  setReply,
+  deleteReply,
 };

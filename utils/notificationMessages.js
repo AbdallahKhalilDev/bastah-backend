@@ -161,6 +161,18 @@ function newReview(shopName, rating) {
   };
 }
 
+// To a CUSTOMER: the shop answered their review. Sent on the FIRST reply only
+// (an edited reply doesn't notify again). Like newReview, it leaves the text
+// out: the tap opens the shop's reviews, where the reply is shown in full.
+function reviewReply(shopName) {
+  return {
+    title: "The shop replied",
+    titleAr: "ردّ المتجر",
+    body: `${shopName} replied to your review.`,
+    bodyAr: `ردّ ${shopName} على تقييمك.`,
+  };
+}
+
 // --- ACCOUNT NOTICES: an admin changed something a SELLER owns -------------
 
 function shopLocked(shopName, reason) {
@@ -250,6 +262,7 @@ module.exports = {
   priceDrop,
   backInStock,
   newReview,
+  reviewReply,
   shopLocked,
   shopUnlocked,
   shopVerified,

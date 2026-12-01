@@ -10,6 +10,28 @@ const mongoose = require("mongoose");
 // running summary numbers — ratingAvg and ratingCount — that we recompute from
 // these reviews whenever one is added/edited/deleted (see review.controller.js).
 // That keeps reading a shop's rating a single instant lookup.
+
+// The shop's public answer to a review ("Sorry, our supplier was late"). At most
+// ONE per review, written only by the owner of the reviewed shop (see
+// setReply in review.controller.js).
+//
+// It sits INSIDE the review rather than in its own collection because it never
+// exists without its review: it's shown with it, and deleted with it. `_id:
+// false` because nothing ever addresses a reply on its own; the review's id is
+// enough.
+//
+// The two dates are set by hand, not by Mongoose's `timestamps`, because an
+// EDIT must keep `createdAt` (when the shop first answered) and only move
+// `updatedAt`.
+const replySchema = new mongoose.Schema(
+  {
+    text: { type: String, required: true, trim: true, maxlength: 1000 },
+    createdAt: { type: Date, required: true },
+    updatedAt: { type: Date, required: true },
+  },
+  { _id: false }
+);
+
 const reviewSchema = new mongoose.Schema(
   {
     // WHO wrote the review. A reference (foreign key) to a User. Required — every
@@ -49,6 +71,13 @@ const reviewSchema = new mongoose.Schema(
     comment: {
       type: String,
       trim: true,
+    },
+    // The shop's reply, or null when it hasn't answered. It never affects the
+    // rating: the stars are the customer's alone. Reviews saved before replies
+    // existed show null too (Mongoose fills in the default when reading).
+    reply: {
+      type: replySchema,
+      default: null,
     },
   },
   {

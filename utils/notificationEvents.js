@@ -32,6 +32,9 @@ const EVENT_TYPES = {
   price_drop: "alert", // → customers with that item in their cart
   back_in_stock: "alert", // → customers with that item in their cart
   new_review: "alert", // → the shop's owner
+  // Step 19.5. An alert (not an account notice) so a customer can mute it,
+  // the same family as new_review going the other way.
+  review_reply: "alert", // → the review's author: the shop answered
   announcement: "announcement", // → everyone an admin chose (never admins)
 
   // Slice 15.3: account notices. An admin changed something a seller owns.

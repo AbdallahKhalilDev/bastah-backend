@@ -5759,6 +5759,136 @@ async function main() {
     r = await req("GET", `/api/shops/${gateShop._id}/reviews`);
     check("the public review list still works, no token needed", r.status === 200 && r.body?.total === 2);
 
+    // ============ Shop replies to reviews ============
+    // Step 19.5. The owner of the reviewed shop may answer a review once, in
+    // public ("Sorry, our supplier was late"). They can edit or remove it; an
+    // admin may remove it (moderation) but never write one, because that would
+    // be speaking for the shop. The review's author is told on the FIRST reply.
+    console.log("\nShop replies to reviews");
+
+    const replyStranger = await User.create({ name: "Reply Stranger", email: "replystranger@test.com", passwordHash: "x", role: "seller" });
+    const replyStrangerToken = tokenFor(replyStranger);
+    const gate2ReviewId = String((await Review.findOne({ author: gateCustomer2._id, shop: gateShop._id }))?._id);
+    const replyUrl = (id) => `/api/reviews/${id}/reply`;
+    const putReply = (id, token, text) => req("PATCH", replyUrl(id), { token, body: { text } });
+    const replyNotices = (userId) => Notification.countDocuments({ recipient: userId, event: "review_reply" });
+
+    r = await req("PATCH", replyUrl(gateReviewId), { body: { text: "Hi" } });
+    check("no token → 401", r.status === 401);
+    r = await putReply(gateReviewId, gateToken, "I reply to myself");
+    check("a customer → 403 (only the shop replies)", r.status === 403);
+    r = await putReply(gateReviewId, adminToken, "Admin speaking for the shop");
+    check("an admin → 403 (an admin never speaks for a shop)", r.status === 403);
+    r = await putReply(gateReviewId, replyStrangerToken, "Not my shop");
+    check("a seller who doesn't own this shop → 403", r.status === 403 && r.body?.error === "Forbidden");
+    r = await putReply("abc", raceSellerToken, "Hi");
+    check("a bad review id → 400", r.status === 400 && r.body?.error === "Invalid review id");
+    r = await putReply(FAKE_ID, raceSellerToken, "Hi");
+    check("an unknown review → 404", r.status === 404 && r.body?.error === "Review not found");
+    r = await req("PATCH", replyUrl(gateReviewId), { token: raceSellerToken, body: {} });
+    check("no text → 400", r.status === 400);
+    r = await putReply(gateReviewId, raceSellerToken, "    ");
+    check("only spaces → 400", r.status === 400 && r.body?.error === "Reply text is required");
+    r = await putReply(gateReviewId, raceSellerToken, "x".repeat(1001));
+    check("more than 1000 characters → 400", r.status === 400 && r.body?.error === "A reply can be at most 1000 characters");
+    check("...and none of those wrote anything", (await Review.findById(gateReviewId))?.reply == null);
+
+    const reviewBefore = await Review.findById(gateReviewId);
+    const ratingBefore = (await Shop.findById(gateShop._id)).ratingAvg;
+    r = await putReply(gateReviewId, raceSellerToken, "  Sorry, our supplier was late that week.  ");
+    const firstReply = r.body?.review?.reply;
+    check("the shop's owner replies → 200", r.status === 200 && firstReply?.text === "Sorry, our supplier was late that week.");
+    check("...with the time it was written", !Number.isNaN(Date.parse(firstReply?.createdAt)) && firstReply?.createdAt === firstReply?.updatedAt);
+    check(
+      "...the reply shows the author's name only (no email)",
+      r.body?.review?.author?.name === "Gate Customer" && r.body?.review?.author?.email === undefined
+    );
+    const reviewAfter = await Review.findById(gateReviewId);
+    check(
+      "...and doesn't make the customer's review look edited (its updatedAt is unchanged)",
+      reviewAfter.updatedAt.getTime() === reviewBefore.updatedAt.getTime()
+    );
+    check("...or change the shop's rating", (await Shop.findById(gateShop._id)).ratingAvg === ratingBefore);
+    check("the review's author is notified once", (await replyNotices(gateCustomer._id)) === 1);
+    const replyNotice = await Notification.findOne({ recipient: gateCustomer._id, event: "review_reply" });
+    check(
+      "...an alert linking the shop, in both languages",
+      replyNotice?.type === "alert" &&
+        String(replyNotice?.link?.shop) === String(gateShop._id) &&
+        replyNotice?.body === "Gate Shop replied to your review." &&
+        replyNotice?.bodyAr === "ردّ Gate Shop على تقييمك."
+    );
+
+    r = await putReply(gateReviewId, raceSellerToken, "Sorry again. It's fixed now.");
+    check("the owner edits the reply → 200, new text", r.status === 200 && r.body?.review?.reply?.text === "Sorry again. It's fixed now.");
+    check(
+      "...keeps when it was first written, and moves updatedAt",
+      r.body?.review?.reply?.createdAt === firstReply?.createdAt &&
+        Date.parse(r.body?.review?.reply?.updatedAt) >= Date.parse(firstReply?.createdAt)
+    );
+    check("...and does NOT notify again", (await replyNotices(gateCustomer._id)) === 1);
+
+    // Where the reply shows up.
+    r = await req("GET", `/api/shops/${gateShop._id}/reviews`);
+    const listedReview = r.body?.reviews?.find((x) => x._id === gateReviewId);
+    check("the public review list shows the reply", listedReview?.reply?.text === "Sorry again. It's fixed now.");
+    check(
+      "...and a review with no reply shows reply: null",
+      r.body?.reviews?.find((x) => x._id === gate2ReviewId)?.reply === null
+    );
+    r = await myGateReview(gateToken, gateShop._id);
+    check("the customer's /mine shows it too", r.body?.review?.reply?.text === "Sorry again. It's fixed now.");
+    r = await req("GET", `/api/admin/reviews?shop=${gateShop._id}`, { token: adminToken });
+    check("so does the admin review list", r.body?.reviews?.some((x) => x.reply?.text === "Sorry again. It's fixed now."));
+
+    // The customer edits their review: the reply stays, and can't be forged.
+    r = await req("PATCH", `/api/reviews/${gateReviewId}`, {
+      token: gateToken,
+      body: { rating: 3, reply: { text: "Fake reply from the customer" } },
+    });
+    check(
+      "the author edits their review → the shop's reply stays, untouched",
+      r.status === 200 && r.body?.review?.rating === 3 && r.body?.review?.reply?.text === "Sorry again. It's fixed now."
+    );
+
+    // A muted customer still gets the reply, just not the alert.
+    await req("PATCH", "/api/auth/me", { token: gate2Token, body: { notificationPrefs: { alerts: false } } });
+    r = await putReply(gate2ReviewId, raceSellerToken, "Thank you!");
+    check("replying to someone who muted alerts → 200", r.status === 200);
+    check("...but no alert for them", (await replyNotices(gateCustomer2._id)) === 0);
+
+    // An admin locked the shop: no new words from it until it's unlocked.
+    await req("PATCH", `/api/admin/shops/${gateShop._id}/lock`, { token: adminToken, body: { locked: true, reason: "Reply check" } });
+    r = await putReply(gateReviewId, raceSellerToken, "Written while locked");
+    check(
+      "the shop is locked → 403 shop_locked, with the admin's reason",
+      r.status === 403 && r.body?.code === "shop_locked" && r.body?.error === "This shop was closed by an admin: Reply check"
+    );
+
+    // Removing a reply.
+    r = await req("DELETE", replyUrl(gateReviewId), { token: gateToken });
+    check("DELETE: a customer → 403", r.status === 403);
+    r = await req("DELETE", replyUrl(gateReviewId), { token: replyStrangerToken });
+    check("DELETE: another seller → 403", r.status === 403);
+    r = await req("DELETE", replyUrl(gateReviewId), { token: raceSellerToken });
+    check(
+      "DELETE: the owner may remove their own words even while locked → 200, reply null",
+      r.status === 200 && r.body?.review?.reply === null && r.body?.review?.rating === 3
+    );
+    await req("PATCH", `/api/admin/shops/${gateShop._id}/lock`, { token: adminToken, body: { locked: false } });
+
+    r = await req("DELETE", replyUrl(gate2ReviewId), { token: adminToken });
+    check("DELETE: an admin may remove any reply (moderation) → 200", r.status === 200 && r.body?.review?.reply === null);
+    r = await req("DELETE", replyUrl(gate2ReviewId), { token: adminToken });
+    check("DELETE again, nothing left to remove → still 200", r.status === 200 && r.body?.review?.reply === null);
+    r = await req("DELETE", replyUrl("abc"), { token: adminToken });
+    check("DELETE: a bad review id → 400", r.status === 400);
+    r = await req("DELETE", replyUrl(FAKE_ID), { token: adminToken });
+    check("DELETE: an unknown review → 404", r.status === 404);
+
+    r = await putReply(gateReviewId, raceSellerToken, "We'd love to see you again.");
+    check("after removing it, the owner may reply again → 200", r.status === 200 && r.body?.review?.reply?.text === "We'd love to see you again.");
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:
