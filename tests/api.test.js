@@ -434,6 +434,57 @@ async function main() {
     errorHandler(dbDown, {}, fr, () => {});
     check("a Node error with its own code (database down) → 500", fr.statusCode === 500);
     check("...and its internal code is NOT sent to the user", !("code" in fr.body));
+    check(
+      "...and neither is its internal message",
+      fr.body.error === "Something went wrong" && !JSON.stringify(fr.body).includes("ECONNREFUSED")
+    );
+
+    // Step 19.1. Controllers check ids before querying, but if one ever forgets,
+    // Mongoose's own errors must still reach the user as a 400 (their request was
+    // wrong), and a real crash must never show how the server is built.
+    console.log("\nError handler: Mongoose errors become 400, crashes stay private");
+
+    fr = fakeRes();
+    errorHandler(new mongoose.Error.CastError("ObjectId", "abc", "_id"), {}, fr, () => {});
+    check("an id that isn't an id (CastError) → 400, not 500", fr.statusCode === 400);
+    check('...saying "Invalid id"', fr.body.error === "Invalid id");
+
+    fr = fakeRes();
+    errorHandler(new mongoose.Error.CastError("ObjectId", "abc", "category"), {}, fr, () => {});
+    check(
+      "a CastError on another field names that field",
+      fr.statusCode === 400 && fr.body.error === "Invalid category"
+    );
+
+    fr = fakeRes();
+    const badReview = new Review({ author: FAKE_ID, shop: FAKE_ID, rating: 2.5 }).validateSync();
+    errorHandler(badReview, {}, fr, () => {});
+    check("a value the schema rejects (ValidationError) → 400", fr.statusCode === 400);
+    check("...with the schema's own message", fr.body.error === "Rating must be a whole number from 1 to 5");
+
+    fr = fakeRes();
+    errorHandler(new Error("Cannot read properties of undefined (reading 'secret')"), {}, fr, () => {});
+    check("a real crash → 500", fr.statusCode === 500);
+    check(
+      "...with a generic message instead of the internal one",
+      fr.body.error === "Something went wrong" && !JSON.stringify(fr.body).includes("secret")
+    );
+
+    fr = fakeRes();
+    errorHandler({ status: 503, message: "pool exhausted on 10.0.0.5" }, {}, fr, () => {});
+    check(
+      "any 5xx keeps its status but hides its message",
+      fr.statusCode === 503 && fr.body.error === "Something went wrong"
+    );
+
+    // Through the real app: broken JSON is refused by express.json itself, with
+    // its own status 400. That must still reach the user as a 400.
+    const brokenJson = await fetch(base + "/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Forwarded-For": nextFakeIp() },
+      body: "{ not json",
+    });
+    check("broken JSON in a request → still 400", brokenJson.status === 400);
 
     // ================= Seller sign-up, with the first shop =================
     console.log("\nPOST /api/auth/seller/register (seller + first shop)");
