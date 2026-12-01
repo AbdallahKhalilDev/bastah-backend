@@ -5953,6 +5953,61 @@ async function main() {
     );
     check("(setup) the radio in the hidden category exists", !!qRadio);
 
+    // ============ Search: shops match category, what they sell, owner, area ============
+    // Step 19.7. Typing "electronics" should also find the SHOPS for it: those
+    // filed under that category, and those that sell a product in it. A shop is
+    // also found by its owner's name, and by its area typed in Arabic (the Area
+    // list knows both names, so "الرمال" reaches a shop whose area says "Rimal").
+    console.log("\nSearch: shops match category, what they sell, owner, area");
+
+    const zOwner = await User.create({ name: "Zaid Qowner", email: "zowner@test.com", passwordHash: "x", role: "seller" });
+    const zCatShop = await Shop.create({ owner: raceSeller._id, name: "Corner Store Z", phone: "95", category: qCat._id });
+    const zSellerShop = await Shop.create({ owner: raceSeller._id, name: "Family Market Z", phone: "96", category: category._id });
+    await Listing.create({ shop: zSellerShop._id, product: qLamp._id, price: 20 });
+    const zHiddenOnlyShop = await Shop.create({ owner: raceSeller._id, name: "Cable Corner Z", phone: "97" });
+    await Listing.create({ shop: zHiddenOnlyShop._id, product: qHiddenProduct._id, price: 5 });
+    const zClosedShop = await Shop.create({ owner: raceSeller._id, name: "Shut Store Z", phone: "98", category: qCat._id, isActive: false });
+    const zRetiredCatShop = await Shop.create({ owner: raceSeller._id, name: "Old Things Z", phone: "99", category: qHiddenCat._id });
+    const zOwnerShop = await Shop.create({ owner: zOwner._id, name: "Plain Shop Z", phone: "100" });
+    await Area.create({ name: "Qbay", nameAr: "شاطئ قيو", slug: "qbay" });
+    const zBayShop = await Shop.create({ owner: raceSeller._id, name: "Seaside Z", phone: "101", area: "Al-Qbay" });
+
+    const globalShops = (q) => req("GET", `/api/search?type=shops&q=${encodeURIComponent(q)}`);
+
+    r = await globalShops("qlights");
+    check(
+      "a CATEGORY name finds the shop filed under it AND the shop that sells a product in it",
+      idsOf(r.body?.results) === expectIds(zCatShop, zSellerShop) && r.body?.total === 2
+    );
+    check(
+      "...but not a shop whose only product in it is hidden, nor a closed shop",
+      !idsOf(r.body?.results).includes(String(zHiddenOnlyShop._id)) && !idsOf(r.body?.results).includes(String(zClosedShop._id))
+    );
+    r = await globalShops("اضاءة زرقاء");
+    check("the Arabic category name finds the same shops", idsOf(r.body?.results) === expectIds(zCatShop, zSellerShop));
+
+    r = await globalShops("qretired");
+    check("a HIDDEN category's name finds no shops through it", r.body?.total === 0);
+
+    r = await globalShops("qowner");
+    check("the OWNER's name finds their shop", idsOf(r.body?.results) === expectIds(zOwnerShop));
+    check("...without revealing who the owner is (no owner field)", r.body?.results?.every((s) => !("owner" in s)));
+
+    r = await globalShops("شاطي قيو");
+    check(
+      "an area's ARABIC name (typed without the hamza) finds a shop whose area is written in English",
+      idsOf(r.body?.results) === expectIds(zBayShop)
+    );
+    r = await globalShops("qbay");
+    check("...and the English area name still finds it directly", idsOf(r.body?.results) === expectIds(zBayShop));
+
+    r = await req("GET", `/api/search?q=${encodeURIComponent("qlights")}`);
+    check(
+      "the dropdown: 1 category, its 2 products and its 2 shops",
+      r.body?.counts?.categories === 1 && r.body?.counts?.products === 2 && r.body?.counts?.shops === 2
+    );
+    check("(setup) the shop in the hidden category exists", !!zRetiredCatShop);
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:
