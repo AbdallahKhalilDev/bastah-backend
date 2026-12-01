@@ -183,6 +183,10 @@ async function createOrder(req, res, next) {
 
   // 6. BUILD every order document in memory — still no writes. If anything is
   //    wrong we bail out here, having changed nothing at all.
+  //
+  //    Every order from one checkout starts its timeline at the SAME moment,
+  //    placed by the customer.
+  const placedAt = new Date();
   const docs = [];
   for (const [shopKey, group] of groups) {
     const shop = shopById.get(shopKey);
@@ -250,6 +254,7 @@ async function createOrder(req, res, next) {
         : null,
       contactPhone: data.contactPhone,
       note: data.note,
+      statusHistory: [{ status: "pending", at: placedAt, by: "customer" }],
     });
   }
   // A note on the three 409s above: any one of them rejects the ENTIRE
@@ -506,15 +511,28 @@ async function updateOrderStatus(req, res, next) {
   //    anything. (Same idea as the cart claim in createOrder.)
   //
   //    cancelReason is only meaningful on a cancellation, so we ignore it
-  //    otherwise rather than letting it linger on a completed order.
+  //    otherwise rather than letting it linger on a completed order. The same
+  //    goes for cancelledBy: WHO cancelled (the caller's role relative to this
+  //    order, never their user id).
+  //
+  //    $push adds one entry to the order's timeline IN THE SAME STEP. Because
+  //    it rides on the same filtered update, a request that loses the race
+  //    above changes nothing at all: no stray history entry, no wrong
+  //    cancelledBy.
   const changes = { status: data.status };
-  if (data.status === "cancelled" && data.cancelReason !== undefined) {
-    changes.cancelReason = data.cancelReason;
+  if (data.status === "cancelled") {
+    changes.cancelledBy = actorRole;
+    if (data.cancelReason !== undefined) {
+      changes.cancelReason = data.cancelReason;
+    }
   }
   const updated = await Order.findOneAndUpdate(
     { _id: order._id, status: order.status },
-    { $set: changes },
-    { new: true } // give back the order AFTER the change
+    {
+      $set: changes,
+      $push: { statusHistory: { status: data.status, at: new Date(), by: actorRole } },
+    },
+    { new: true, runValidators: true } // give back the order AFTER the change
   );
   if (!updated) {
     // Someone else moved it a moment ago. Like the 409 above, it's the order's

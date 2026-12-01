@@ -121,6 +121,31 @@ const deliveryAddressSchema = new mongoose.Schema(
   { _id: false }
 );
 
+// Every status an order can be in, listed ONCE here so the `status` field and
+// the history entries below can never disagree. `delivering` is only ever
+// reachable when deliveryMethod === "delivery" (the shop is on its way); that's
+// enforced by the transition table in utils/orderQueries.js, not by this list.
+const STATUSES = ["pending", "accepted", "ready", "delivering", "completed", "cancelled"];
+
+// WHO made a move, as a role RELATIVE TO THIS ORDER: the customer who placed
+// it, the seller who owns its shop, or an admin. Deliberately a role and never
+// a user id. The customer sees this order, and a seller's user id must never
+// reach a customer (the same reason isOrderSeller re-reads the shop instead of
+// widening the public shop fields).
+const ACTOR_ROLES = ["customer", "seller", "admin"];
+
+// One line of an order's timeline: "accepted, at 10:42, by the seller".
+// `_id: false` for the same reason as the item lines above: an entry is only
+// ever ADDED, never changed or addressed on its own.
+const statusHistorySchema = new mongoose.Schema(
+  {
+    status: { type: String, enum: STATUSES, required: true },
+    at: { type: Date, required: true },
+    by: { type: String, enum: ACTOR_ROLES, required: true },
+  },
+  { _id: false }
+);
+
 const orderSchema = new mongoose.Schema(
   {
     // WHO placed it. Always set from the login token, never from the request
@@ -223,17 +248,21 @@ const orderSchema = new mongoose.Schema(
     // order starts at.
     status: {
       type: String,
-      enum: [
-        "pending",
-        "accepted",
-        "ready",
-        // Only ever reachable when deliveryMethod === "delivery" — the shop is
-        // on its way. Enforced by the transition table, not by this enum.
-        "delivering",
-        "completed",
-        "cancelled",
-      ],
+      enum: STATUSES,
       default: "pending",
+    },
+
+    // The order's timeline: one entry per status it has been in, oldest first,
+    // each saying WHEN and WHO. Checkout writes the first entry (pending, by the
+    // customer). Every status change adds one more in the SAME database step
+    // that changes `status`, so a move that loses a race adds nothing.
+    //
+    // Orders saved before this field existed simply have an empty list
+    // (Mongoose shows a missing array as []). No migration: the apps fall back
+    // to createdAt for "placed at".
+    statusHistory: {
+      type: [statusHistorySchema],
+      default: [],
     },
 
     // How the seller reaches this customer. Required, because "connect the
@@ -260,6 +289,21 @@ const orderSchema = new mongoose.Schema(
     cancelReason: {
       type: String,
       trim: true,
+    },
+
+    // WHO cancelled it (a role, like statusHistory.by), or null if it isn't
+    // cancelled. The last history entry says the same thing; this copy exists
+    // so "was this cancelled BY THE SHOP?" is a plain filter. The review gate
+    // asks exactly that: a customer may review a shop after the shop cancelled
+    // their order, but not after cancelling it themselves. Both are written in
+    // the same single update, so they can't disagree.
+    //
+    // On orders cancelled before this field existed it is null, meaning
+    // "unknown", and an unknown cancellation unlocks nothing.
+    cancelledBy: {
+      type: String,
+      enum: ACTOR_ROLES,
+      default: null,
     },
   },
   {

@@ -5371,6 +5371,116 @@ async function main() {
       "...only ONE status notification was sent",
       (await Notification.countDocuments({ "link.order": statusRaceOrder._id })) === 1
     );
+    check(
+      "...exactly ONE history entry was added, naming the winner",
+      storedRaceOrder.statusHistory?.length === 1 &&
+        storedRaceOrder.statusHistory[0].status === storedRaceOrder.status &&
+        storedRaceOrder.statusHistory[0].by === (storedRaceOrder.status === "accepted" ? "seller" : "customer")
+    );
+    check(
+      "...and cancelledBy matches the winner",
+      storedRaceOrder.cancelledBy === (storedRaceOrder.status === "cancelled" ? "customer" : null)
+    );
+
+    // ============ Order history: when each step happened, and who did it ============
+    // Step 19.2. Every order keeps a list of { status, at, by } entries, and a
+    // cancelled order says WHO cancelled it. `by` is a role relative to the
+    // order (customer / seller / admin), never a user id.
+    console.log("\nOrder history: when each step happened, and who did it");
+
+    const historyCheckout = async () => {
+      await req("POST", "/api/cart/items", { token: raceCustomerToken, body: { listing: raceListing.id, quantity: 1 } });
+      const placed = await req("POST", "/api/orders", { token: raceCustomerToken, body: { contactPhone: "0599" } });
+      return placed.body?.orders?.[0];
+    };
+    const moveOrder = (id, token, status) =>
+      req("PATCH", `/api/orders/${id}/status`, { token, body: { status } });
+    // "pending/customer,accepted/seller" — easy to compare in one go.
+    const historyOf = (order) => (order?.statusHistory || []).map((h) => `${h.status}/${h.by}`).join(",");
+
+    let histOrder = await historyCheckout();
+    check("checkout: a new order starts with one entry, pending by the customer", historyOf(histOrder) === "pending/customer");
+    check("...with a real time on it", !Number.isNaN(Date.parse(histOrder?.statusHistory?.[0]?.at)));
+    check("...and nobody has cancelled it (cancelledBy null)", histOrder?.cancelledBy === null);
+
+    r = await moveOrder(histOrder._id, raceSellerToken, "accepted");
+    check("a move's reply already shows the new entry", historyOf(r.body?.order) === "pending/customer,accepted/seller");
+    await moveOrder(histOrder._id, adminToken, "ready");
+    r = await moveOrder(histOrder._id, raceSellerToken, "completed");
+    check(
+      "walked to completed: every step in order, with the right role (an admin step says admin)",
+      historyOf(r.body?.order) === "pending/customer,accepted/seller,ready/admin,completed/seller"
+    );
+    const stepTimes = (r.body?.order?.statusHistory || []).map((h) => Date.parse(h.at));
+    check(
+      "...and the times never go backwards",
+      stepTimes.length === 4 && stepTimes.every((t, i) => i === 0 || t >= stepTimes[i - 1])
+    );
+    check("...a completed order has cancelledBy null", r.body?.order?.cancelledBy === null);
+
+    // A refused move must leave no trace.
+    r = await moveOrder(histOrder._id, raceSellerToken, "pending");
+    check("a refused move (409)...", r.status === 409);
+    let storedHistOrder = await Order.findById(histOrder._id);
+    check("...adds no history entry", storedHistOrder.statusHistory?.length === 4);
+
+    // Who cancelled: each of the three people who can.
+    histOrder = await historyCheckout();
+    r = await req("PATCH", `/api/orders/${histOrder._id}/status`, {
+      token: raceCustomerToken,
+      body: { status: "cancelled", cancelReason: "changed my mind" },
+    });
+    check("the customer cancels → cancelledBy customer", r.body?.order?.cancelledBy === "customer");
+    check("...and the last entry says the same", historyOf(r.body?.order) === "pending/customer,cancelled/customer");
+
+    histOrder = await historyCheckout();
+    r = await moveOrder(histOrder._id, raceCustomerToken, "accepted");
+    check("a forbidden move (403)...", r.status === 403);
+    storedHistOrder = await Order.findById(histOrder._id);
+    check("...adds no history entry either", storedHistOrder.statusHistory?.length === 1);
+    await moveOrder(histOrder._id, raceSellerToken, "accepted");
+    r = await moveOrder(histOrder._id, raceSellerToken, "cancelled");
+    check(
+      "the shop cancels (even after accepting) → cancelledBy seller",
+      r.body?.order?.status === "cancelled" && r.body?.order?.cancelledBy === "seller"
+    );
+
+    histOrder = await historyCheckout();
+    r = await moveOrder(histOrder._id, adminToken, "cancelled");
+    check("an admin cancels → cancelledBy admin", r.body?.order?.cancelledBy === "admin");
+
+    // The read endpoints carry the new fields, for the customer and the shop.
+    r = await req("GET", `/api/orders/${histOrder._id}`, { token: raceCustomerToken });
+    check(
+      "GET /api/orders/:id shows the history and who cancelled",
+      historyOf(r.body?.order) === "pending/customer,cancelled/admin" && r.body?.order?.cancelledBy === "admin"
+    );
+    r = await req("GET", "/api/orders/incoming", { token: raceSellerToken });
+    check(
+      "the seller's inbox shows the history too",
+      r.body?.orders?.length > 0 && r.body.orders.every((o) => Array.isArray(o.statusHistory))
+    );
+
+    // An order saved before this step has neither field stored. It must still
+    // read cleanly: an empty history and an unknown (null) canceller. A raw
+    // insert skips Mongoose, so nothing fills them in on the way to the database.
+    const oldOrder = await Order.collection.insertOne({
+      customer: raceCustomer._id,
+      shop: raceShop._id,
+      items: [raceLine],
+      subtotal: 12,
+      total: 12,
+      contactPhone: "0599",
+      status: "cancelled",
+      createdAt: new Date(),
+      updatedAt: new Date(),
+    });
+    r = await req("GET", `/api/orders/${oldOrder.insertedId}`, { token: raceCustomerToken });
+    check(
+      "an order from before this step reads with statusHistory []",
+      r.status === 200 && Array.isArray(r.body?.order?.statusHistory) && r.body.order.statusHistory.length === 0
+    );
+    check("...and cancelledBy null (we don't know who cancelled it)", r.body?.order?.cancelledBy === null);
 
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
