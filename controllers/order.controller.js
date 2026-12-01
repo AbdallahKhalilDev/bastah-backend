@@ -13,6 +13,7 @@ const Area = require("../models/Area");
 const {
   ORDER_STATUSES,
   canTransition,
+  withNextActions,
   getPopulatedOrder,
   findOrders,
   resolveActorRole,
@@ -340,10 +341,13 @@ async function createOrder(req, res, next) {
   //    NOTE THE ARRAY. This is the one create endpoint in Bastah that returns a
   //    LIST rather than a single object, because one cart can legitimately
   //    become several orders. Frontends must handle that.
+  //
+  //    Each order also carries `nextActions`, the buttons its viewer may press
+  //    (see withNextActions). Here the viewer is always the customer.
   const orders = await Promise.all(
     created.map((order) => getPopulatedOrder(order._id))
   );
-  res.status(201).json({ orders });
+  res.status(201).json({ orders: orders.map((o) => withNextActions(o, "customer")) });
 }
 
 // GET /api/orders
@@ -372,7 +376,13 @@ async function listMyOrders(req, res, next) {
     Order.countDocuments(filter),
   ]);
 
-  res.json({ orders, page, limit, total });
+  // The caller is this order's customer, so the buttons are a customer's.
+  res.json({
+    orders: orders.map((o) => withNextActions(o, "customer")),
+    page,
+    limit,
+    total,
+  });
 }
 
 // GET /api/orders/:id
@@ -403,7 +413,9 @@ async function getOrder(req, res, next) {
     return next({ status: 403, message: "Forbidden" });
   }
 
-  res.json({ order });
+  // 4. Reply with the buttons THIS caller may press: the same order shows a
+  //    customer different buttons than its seller.
+  res.json({ order: withNextActions(order, actorRole) });
 }
 
 // GET /api/orders/incoming
@@ -439,7 +451,16 @@ async function listIncomingOrders(req, res, next) {
     Order.countDocuments(filter),
   ]);
 
-  res.json({ orders, page, limit, total });
+  // The buttons are the caller's: a seller's on their own shops' orders, an
+  // admin's on everyone's. One role per account, and this route only lets
+  // sellers and admins in, so the account's role IS their role on every
+  // order in this list.
+  res.json({
+    orders: orders.map((o) => withNextActions(o, req.user.role)),
+    page,
+    limit,
+    total,
+  });
 }
 
 // PATCH /api/orders/:id/status
@@ -549,8 +570,10 @@ async function updateOrderStatus(req, res, next) {
   //     returned early, so a 400/403/409 never creates a notification.
   await notifyOrderStatusChanged(updated, actorRole, req.user.id);
 
-  // 7. Return the same populated shape every other order endpoint returns.
-  res.json({ order: await getPopulatedOrder(updated._id) });
+  // 7. Return the same populated shape every other order endpoint returns,
+  //    with the caller's NEXT buttons for the order's new status.
+  const populated = await getPopulatedOrder(updated._id);
+  res.json({ order: withNextActions(populated, actorRole) });
 }
 
 module.exports = {

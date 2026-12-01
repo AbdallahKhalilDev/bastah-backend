@@ -5482,6 +5482,116 @@ async function main() {
     );
     check("...and cancelledBy null (we don't know who cancelled it)", r.body?.order?.cancelledBy === null);
 
+    // ============ Order buttons: nextActions ============
+    // Step 19.3. Every order in every order reply lists the moves THIS viewer may
+    // make right now, worked out from the same TRANSITIONS table that
+    // PATCH /status obeys. The apps draw exactly these buttons, so they can
+    // never show one that fails.
+    console.log("\nOrder buttons: nextActions on every order reply");
+
+    const orderQueries = require("../utils/orderQueries");
+    const actionsFor = (status, actorRole, deliveryMethod = "pickup") =>
+      typeof orderQueries.nextActions === "function"
+        ? orderQueries.nextActions({ status, actorRole, deliveryMethod }).join(",")
+        : "(missing)";
+    check("pending, customer → cancelled", actionsFor("pending", "customer") === "cancelled");
+    check("pending, seller → accepted, cancelled", actionsFor("pending", "seller") === "accepted,cancelled");
+    check("pending, admin → the same as the seller", actionsFor("pending", "admin") === "accepted,cancelled");
+    check("accepted, customer → nothing (they phone the shop)", actionsFor("accepted", "customer") === "");
+    check("accepted, seller → ready, cancelled", actionsFor("accepted", "seller") === "ready,cancelled");
+    check(
+      "ready pickup, seller → completed, cancelled (no delivering)",
+      actionsFor("ready", "seller", "pickup") === "completed,cancelled"
+    );
+    check(
+      "ready delivery, seller → delivering first",
+      actionsFor("ready", "seller", "delivery") === "delivering,completed,cancelled"
+    );
+    check("delivering, seller → completed, cancelled", actionsFor("delivering", "seller", "delivery") === "completed,cancelled");
+    check(
+      "completed and cancelled → nothing, for anyone",
+      ["customer", "seller", "admin"].every((role) => actionsFor("completed", role) === "" && actionsFor("cancelled", role) === "")
+    );
+
+    // Over HTTP: every endpoint that returns orders carries them.
+    let btnOrder = await historyCheckout();
+    check("checkout reply: the customer may only cancel", btnOrder?.nextActions?.join() === "cancelled");
+
+    r = await req("GET", "/api/orders", { token: raceCustomerToken });
+    check(
+      "my orders list: the same",
+      r.body?.orders?.find((o) => o._id === btnOrder?._id)?.nextActions?.join() === "cancelled"
+    );
+    check(
+      "...and every order in the list has a nextActions array",
+      r.body?.orders?.length > 0 && r.body.orders.every((o) => Array.isArray(o.nextActions))
+    );
+
+    r = await req("GET", "/api/orders/incoming", { token: raceSellerToken });
+    check(
+      "the seller's inbox: accept or cancel",
+      r.body?.orders?.find((o) => o._id === btnOrder?._id)?.nextActions?.join() === "accepted,cancelled"
+    );
+    r = await req("GET", `/api/orders/incoming?shop=${raceShop._id}`, { token: adminToken });
+    check(
+      "an admin's inbox: the same moves as the seller",
+      r.body?.orders?.find((o) => o._id === btnOrder?._id)?.nextActions?.join() === "accepted,cancelled"
+    );
+
+    r = await moveOrder(btnOrder?._id, raceSellerToken, "accepted");
+    check("a move's reply shows the mover's NEXT buttons", r.body?.order?.nextActions?.join() === "ready,cancelled");
+
+    r = await req("GET", `/api/orders/${btnOrder?._id}`, { token: raceCustomerToken });
+    check(
+      "GET /:id as the customer of an accepted order → no buttons",
+      Array.isArray(r.body?.order?.nextActions) && r.body.order.nextActions.length === 0
+    );
+    r = await req("GET", `/api/orders/${btnOrder?._id}`, { token: raceSellerToken });
+    check("GET /:id as the seller → ready, cancelled", r.body?.order?.nextActions?.join() === "ready,cancelled");
+
+    // A delivery order shows the extra step. Made directly, because raceShop has
+    // no delivery zones.
+    const deliveryBtnOrder = await Order.create({
+      customer: raceCustomer._id,
+      shop: raceShop._id,
+      items: [raceLine],
+      subtotal: 12,
+      total: 12,
+      contactPhone: "0599",
+      status: "ready",
+      deliveryMethod: "delivery",
+    });
+    r = await req("GET", `/api/orders/${deliveryBtnOrder._id}`, { token: raceSellerToken });
+    check(
+      "a ready DELIVERY order → delivering, completed, cancelled",
+      r.body?.order?.nextActions?.join() === "delivering,completed,cancelled"
+    );
+
+    // The promise to the apps: every button shown really works. From a fresh
+    // order, press the FIRST button each time until none are left.
+    btnOrder = await historyCheckout();
+    const walked = ["pending"];
+    let current = (await req("GET", `/api/orders/${btnOrder?._id}`, { token: raceSellerToken })).body?.order;
+    let everyPressWorked = true;
+    for (let i = 0; i < 6 && current?.nextActions?.length; i++) {
+      const pressed = await moveOrder(btnOrder._id, raceSellerToken, current.nextActions[0]);
+      if (pressed.status !== 200) everyPressWorked = false;
+      current = pressed.body?.order;
+      walked.push(current?.status);
+    }
+    check("pressing the first button each time: every press works", everyPressWorked && walked.length > 1);
+    check("...walking pending → accepted → ready → completed", walked.join(",") === "pending,accepted,ready,completed");
+    check("...and ending with no buttons left", Array.isArray(current?.nextActions) && current.nextActions.length === 0);
+
+    // Nothing else in the reply changed: the same keys as before, plus one.
+    const plainOrder = JSON.parse(JSON.stringify(await orderQueries.getPopulatedOrder(btnOrder?._id)));
+    r = await req("GET", `/api/orders/${btnOrder?._id}`, { token: raceSellerToken });
+    const replyKeys = Object.keys(r.body?.order || {}).filter((k) => k !== "nextActions").sort().join();
+    check(
+      "the reply is the old shape plus nextActions, nothing else changed",
+      replyKeys === Object.keys(plainOrder).sort().join() && "nextActions" in (r.body?.order || {})
+    );
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:

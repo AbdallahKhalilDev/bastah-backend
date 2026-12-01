@@ -123,6 +123,45 @@ function canTransition({ from, to, actorRole, deliveryMethod }) {
   return "ok";
 }
 
+// Which moves may THIS viewer make on THIS order right now? These are the
+// buttons the apps draw ("Accept", "Mark as ready", "Cancel"...).
+//
+// It doesn't know any rules of its own: it simply asks canTransition about
+// every status and keeps the ones that answer "ok". So it can never disagree
+// with what PATCH /api/orders/:id/status will accept. A button the apps show
+// always works (unless someone else moved the order a moment earlier, which
+// is the 409 order_changed).
+//
+// The answer comes in ORDER_STATUSES order, which puts the forward move first
+// and "cancelled" last. The apps can show the first one as the big button.
+//   pending,  customer → ["cancelled"]
+//   pending,  seller   → ["accepted", "cancelled"]
+//   ready,    seller, delivery → ["delivering", "completed", "cancelled"]
+//   completed / cancelled → [] for everyone
+function nextActions({ status, actorRole, deliveryMethod }) {
+  return ORDER_STATUSES.filter(
+    (to) => canTransition({ from: status, to, actorRole, deliveryMethod }) === "ok"
+  );
+}
+
+// An order ready to send, plus its `nextActions` for the person viewing it.
+// Every order endpoint replies through here.
+//
+// toJSON() first turns the Mongoose document into a plain object, EXACTLY the
+// one res.json() would have sent anyway. Adding one key to that object leaves
+// everything else in the reply as it was. (The viewer's role can't live on the
+// model itself, because one order looks different to its customer and to its
+// seller.)
+function withNextActions(order, actorRole) {
+  const plain = order.toJSON();
+  plain.nextActions = nextActions({
+    status: order.status,
+    actorRole,
+    deliveryMethod: order.deliveryMethod,
+  });
+  return plain;
+}
+
 // --- The shared populate --------------------------------------------------
 // ONE description of what a "readable order" looks like, used by the
 // single-order read AND the list endpoints, so they can't drift.
@@ -240,6 +279,8 @@ module.exports = {
   ORDER_STATUSES,
   TRANSITIONS,
   canTransition,
+  nextActions,
+  withNextActions,
   ORDER_POPULATE,
   getPopulatedOrder,
   findOrders,
