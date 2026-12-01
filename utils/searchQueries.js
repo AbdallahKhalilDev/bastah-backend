@@ -34,17 +34,52 @@ const { PUBLIC_SHOP_FIELDS } = require("./homeQueries");
 // dropdown shows a taste of each type, with a "See all N" link for the rest.
 const DROPDOWN_LIMIT = 5;
 
-// Products — bilingual: match the English name OR the Arabic nameAr, the same
-// fields the existing /api/products/search matches. Sorted A→Z for a predictable
+// The ids of the categories whose English OR Arabic name matches the search.
+// Only categories customers can see: a category an admin hid has no products
+// to offer through its name (the same rule as "a hidden category can't be
+// picked"). A tiny query: there are only a handful of categories.
+function matchingCategoryIds(rx) {
+  return Category.distinct("_id", { isActive: true, $or: [{ name: rx }, { nameAr: rx }] });
+}
+
+// THE text condition of every product search: the global search below AND
+// /api/products/search both use it, so they can never disagree about which
+// products match. Returns null when there's nothing to search for (no text),
+// otherwise a condition to add to a filter.
+//
+// A product matches when the text appears in:
+//   - its English or Arabic NAME,
+//   - its DESCRIPTION ("1kg bag of refined sugar"), or
+//   - its CATEGORY's name: typing "electronics" or "إلكترونيات" finds every
+//     product in Electronics, even though no product name says so.
+//
+// The category part needs one small lookup first (which categories match?),
+// then becomes a plain "category is one of these ids" condition.
+async function productTextFilter(q) {
+  const rx = searchPattern(q); // null = nothing to search for yet
+  if (!rx) return null;
+
+  const categoryIds = await matchingCategoryIds(rx);
+  return {
+    $or: [
+      { name: rx },
+      { nameAr: rx },
+      { description: rx },
+      { category: { $in: categoryIds } },
+    ],
+  };
+}
+
+// Products: matched by productTextFilter above. Sorted A→Z for a predictable
 // type-ahead. Category populated down to name/nameAr only, like every other
 // product read.
 async function searchProducts({ q, limit, skip = 0 }) {
-  const rx = searchPattern(q); // null = nothing to search for yet
-  if (!rx) return { items: [], total: 0 };
+  const textFilter = await productTextFilter(q);
+  if (!textFilter) return { items: [], total: 0 };
 
-  // Not hidden (VISIBLE_PRODUCT) AND the name matches: every key of a filter
+  // Not hidden (VISIBLE_PRODUCT) AND the text matches: every key of a filter
   // must hold, so the two conditions sit side by side.
-  const filter = { ...VISIBLE_PRODUCT, $or: [{ name: rx }, { nameAr: rx }] };
+  const filter = { ...VISIBLE_PRODUCT, ...textFilter };
   const [items, total] = await Promise.all([
     Product.find(filter)
       // `_id` is the TIE-BREAKER. Two products can share a name, and MongoDB
@@ -106,6 +141,7 @@ async function searchCategories({ q, limit, skip = 0 }) {
 
 module.exports = {
   DROPDOWN_LIMIT,
+  productTextFilter,
   searchProducts,
   searchShops,
   searchCategories,

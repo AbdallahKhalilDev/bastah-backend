@@ -5889,6 +5889,70 @@ async function main() {
     r = await putReply(gateReviewId, raceSellerToken, "We'd love to see you again.");
     check("after removing it, the owner may reply again → 200", r.status === 200 && r.body?.review?.reply?.text === "We'd love to see you again.");
 
+    // ============ Search: products match their description and category ============
+    // Step 19.6. Typing a category's name ("Lights", "إضاءة") should find the
+    // products IN that category, and a word from a product's description should
+    // find it too. Both product searches (the global one and
+    // /api/products/search) use the same filter, so they always agree.
+    // Made-up names, so nothing else in this file can match and counts are exact.
+    console.log("\nSearch: products match their description and category");
+
+    const qCat = await Category.create({ name: "Qlights", nameAr: "إضاءة زرقاء", slug: "qlights" });
+    const qHiddenCat = await Category.create({ name: "Qretired", nameAr: "قديم قيو", slug: "qretired", isActive: false });
+    const qLamp = await Product.create({ name: "Desk Lamp Q", nameAr: "مصباح مكتب", category: qCat._id });
+    const qBulb = await Product.create({ name: "Bulb Pack Q", nameAr: "علبة لمبات", category: qCat._id });
+    const qHiddenProduct = await Product.create({ name: "Cable Q", nameAr: "كابل", category: qCat._id, isActive: false });
+    const qGlow = await Product.create({
+      name: "Night Light Q",
+      nameAr: "ضوء ليلي",
+      description: "Soft qglow for children's rooms",
+      category: category._id,
+    });
+    const qRadio = await Product.create({ name: "Old Radio Q", nameAr: "راديو", category: qHiddenCat._id });
+
+    const idsOf = (items) => (items || []).map((p) => String(p._id)).sort().join();
+    const expectIds = (...docs) => docs.map((d) => String(d._id)).sort().join();
+    const globalProducts = (q) => req("GET", `/api/search?type=products&q=${encodeURIComponent(q)}`);
+    const catalogSearch = (q, extra = "") => req("GET", `/api/products/search?q=${encodeURIComponent(q)}${extra}`);
+
+    r = await globalProducts("qglow");
+    check("a word only in the DESCRIPTION finds the product (global search)", idsOf(r.body?.results) === expectIds(qGlow));
+    r = await catalogSearch("qglow");
+    check("...and in /api/products/search", idsOf(r.body?.products) === expectIds(qGlow) && r.body?.total === 1);
+
+    r = await globalProducts("qlights");
+    check(
+      "a CATEGORY name finds the products in it (global search)",
+      idsOf(r.body?.results) === expectIds(qLamp, qBulb) && r.body?.total === 2
+    );
+    r = await catalogSearch("Qlights");
+    check("...and in /api/products/search", idsOf(r.body?.products) === expectIds(qLamp, qBulb) && r.body?.total === 2);
+    check("...but never a product an admin hid", !idsOf(r.body?.products).includes(String(qHiddenProduct._id)));
+
+    r = await globalProducts("اضاءة زرقاء");
+    check(
+      "the Arabic category name works too, even typed without the hamza",
+      idsOf(r.body?.results) === expectIds(qLamp, qBulb)
+    );
+
+    r = await globalProducts("qretired");
+    check("a HIDDEN category's name finds nothing through it", r.body?.total === 0);
+
+    r = await catalogSearch("qlights", `&category=${category._id}`);
+    check("?category= still narrows the search (Qlights products aren't in Grocery) → 0", r.body?.total === 0);
+    r = await catalogSearch("qlights", `&category=${qCat._id}`);
+    check("...and the right ?category= keeps them", r.body?.total === 2);
+
+    r = await catalogSearch("desk lamp q");
+    check("the product's own name still works", idsOf(r.body?.products) === expectIds(qLamp));
+
+    r = await req("GET", `/api/search?q=${encodeURIComponent("qlights")}`);
+    check(
+      "the dropdown shows the category AND its products",
+      r.body?.counts?.categories === 1 && r.body.categories?.[0]?.name === "Qlights" && r.body.counts.products === 2
+    );
+    check("(setup) the radio in the hidden category exists", !!qRadio);
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:

@@ -3,7 +3,7 @@ const { z } = require("zod");
 const Product = require("../models/Product");
 const parsePagination = require("../utils/pagination");
 const homeQueries = require("../utils/homeQueries");
-const searchPattern = require("../utils/searchPattern");
+const { productTextFilter } = require("../utils/searchQueries");
 const { checkCategory } = require("../utils/shopRules");
 
 // --- Input validation ---------------------------------------------------
@@ -127,15 +127,16 @@ async function searchProducts(req, res, next) {
   // product that isn't hidden"; each param we're given adds another condition.
   const filter = { ...VISIBLE_PRODUCT };
 
-  // q — case-insensitive PARTIAL text match on name OR nameAr. We use a regex:
-  // "sug" matches "Sugar", "sugar cane", etc., and "اطفال" matches "أطفال"
-  // (searchPattern handles the Arabic spelling variants). ($or = "either field
-  // can match".) Approach note: a regex is the simple way to match a substring
-  // as the user types; a MongoDB text index would scale better on a huge
-  // catalog but only matches whole words, so regex fits this MVP.
-  const rx = searchPattern(req.query.q);
-  if (rx) {
-    filter.$or = [{ name: rx }, { nameAr: rx }];
+  // q — case-insensitive PARTIAL text match: "sug" matches "Sugar", and
+  // "اطفال" matches "أطفال". WHICH fields match (name, Arabic name,
+  // description, category name) is decided by productTextFilter, the same
+  // function the global search uses, so the two searches always agree.
+  // Approach note: a regex is the simple way to match a substring as the user
+  // types; a MongoDB text index would scale better on a huge catalog but only
+  // matches whole words, so regex fits this MVP.
+  const textFilter = await productTextFilter(req.query.q);
+  if (textFilter) {
+    Object.assign(filter, textFilter);
   }
 
   // category — filter to one category. It's a real id the caller supplied, so a
