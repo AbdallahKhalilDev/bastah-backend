@@ -64,4 +64,31 @@ function searchPattern(text) {
   return new RegExp(pieces.join(OPTIONAL_MARKS), "i");
 }
 
+// At most this many words count in a search. Each word costs a few small
+// lookups (Step 19.9), so a pasted paragraph can't turn into hundreds.
+const MAX_WORDS = 5;
+
+// Splits what was typed into WORDS, one pattern each (Step 19.9), so the
+// product and shop searches can match the words in any order: "bottle water"
+// finds "Water Bottle", and "kids car" finds "Kids' Toy Car" (a word may be
+// skipped).
+//   - vowel marks are dropped first, exactly like searchPattern;
+//   - a word typed twice counts once ("bottle Bottle" = "bottle");
+//   - only the first MAX_WORDS words are used.
+// Returns [] when there's nothing to search for.
+//
+// Used ONLY by the product and shop searches. The admin lists' ?q and the
+// category search still match the whole text as one phrase.
+function searchWords(text) {
+  const cleaned = typeof text === "string" ? text.replace(MARKS_IN_TEXT, "").trim() : "";
+  if (!cleaned) return [];
+
+  const unique = [...new Set(cleaned.split(/\s+/).map((word) => word.toLowerCase()))];
+  return unique.slice(0, MAX_WORDS).map(searchPattern);
+}
+
+// The main export stays the function itself, so every existing
+// `require("./searchPattern")` keeps working; searchWords rides along on it.
 module.exports = searchPattern;
+module.exports.searchWords = searchWords;
+module.exports.MAX_WORDS = MAX_WORDS;

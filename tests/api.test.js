@@ -6094,6 +6094,63 @@ async function main() {
     );
     check("(setup) the ranked products exist", !!(pNameAndDesc && pName && pCat && pDesc));
 
+    // ============ Search: several words, in any order ============
+    // Step 19.9. The text is split into words (at most 5). A result must match
+    // EVERY word, but each word may match a different field, in any order.
+    // With 2+ words, a name holding the whole phrase gets bonus points, so
+    // typing a name exactly still puts that item first.
+    console.log("\nSearch: several words, in any order");
+
+    await Product.create({ name: "Water Bottle M", nameAr: "زجاجة ماء", category: category._id });
+    await Product.create({ name: "Bottle for Water M", nameAr: "زجاجة للماء", category: category._id });
+    await Product.create({ name: "Bottle Opener M", nameAr: "فتاحة", description: "Opens water and soda", category: category._id });
+    await Product.create({ name: "Kids' Toy Car M", nameAr: "سيارة لعبة صغيرة", category: category._id });
+    await Product.create({ name: "Qone Qtwo Qthree Qfour Qfive", nameAr: "خمسة", category: category._id });
+
+    r = await globalProducts("bottle water");
+    check(
+      "words in any order: 'bottle water' finds all three bottles",
+      namesOf(r.body?.results).split(" | ").sort().join(" | ") === "Bottle Opener M | Bottle for Water M | Water Bottle M"
+    );
+    r = await globalProducts("water bottle");
+    check(
+      "the exact phrase in the name ranks first (bonus), then both words in the name, then the description match",
+      namesOf(r.body?.results) === "Water Bottle M | Bottle for Water M | Bottle Opener M"
+    );
+    r = await catalogSearch("water bottle");
+    check("/api/products/search ranks them the same way", namesOf(r.body?.products) === "Water Bottle M | Bottle for Water M | Bottle Opener M");
+
+    r = await globalProducts("kids car");
+    // "Baby Wipes" matches too: its category "Baby & Kids Care" contains both
+    // "kids" and "car" (each word is a "contains" match, the same reason "men"
+    // finds "Women's"). Fine, as long as the real match ranks first: two name
+    // matches (6 points) beat two category matches (4).
+    check(
+      "a skipped word: 'kids car' finds Kids' Toy Car, ranked first",
+      r.body?.results?.[0]?.name === "Kids' Toy Car M" && namesOf(r.body?.results).includes("Baby Wipes")
+    );
+    r = await globalProducts("night children");
+    check("each word may match a different field (name + description)", namesOf(r.body?.results) === "Night Light Q");
+    r = await globalProducts("bottle zzznothing");
+    check("EVERY word must match: one unknown word → no results", r.body?.total === 0);
+
+    r = await globalProducts("qone qtwo qthree qfour qfive qzzz");
+    check("only the first 5 words count (a 6th is ignored)", namesOf(r.body?.results) === "Qone Qtwo Qthree Qfour Qfive");
+    r = await globalProducts("qone qtwo qthree qfour qzzz");
+    check("...but all of those 5 must match", r.body?.total === 0);
+    r = await globalProducts("bottle bottle   BOTTLE");
+    check("a repeated word counts once (same results as one word)", r.body?.total === (await globalProducts("bottle")).body?.total);
+
+    // Shops: one word for WHAT (a category), one for WHERE (an area).
+    const zBayLightShop = await Shop.create({ owner: raceSeller._id, name: "Bay Lights Z", phone: "120", category: qCat._id, area: "Qbay Road" });
+    r = await globalShops("qlights qbay");
+    check("shops: 'qlights qbay' → the shop in Qbay that does Qlights", idsOf(r.body?.results) === expectIds(zBayLightShop));
+    r = await globalShops("شاطي قيو اضاءة زرقاء");
+    check(
+      "the same in Arabic, area words first, typed without hamzas",
+      idsOf(r.body?.results) === expectIds(zBayLightShop)
+    );
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:

@@ -21,7 +21,8 @@
 // Built in slices: PRODUCTS (Slice 1) + SHOPS (Slice 2) + CATEGORIES (Slice 3).
 // Step 19 widened WHAT matches (productTextSearch and shopTextSearch below):
 // descriptions, category names, what a shop sells, its owner's name, and area
-// names in Arabic. It also ranks the results: best match first (rankedPage).
+// names in Arabic. It also ranks the results: best match first (rankedPage),
+// and splits what was typed into words, matched in any order (combineWords).
 
 const Product = require("../models/Product");
 const Shop = require("../models/Shop");
@@ -31,6 +32,7 @@ const User = require("../models/User");
 const Area = require("../models/Area");
 const { VISIBLE_PRODUCT } = require("./productRules");
 const searchPattern = require("./searchPattern");
+const { searchWords } = searchPattern;
 const escapeRegex = require("./escapeRegex");
 // Reuse the SAME safe public shop projection the Home page uses — one source of
 // truth for "which shop fields are safe to expose" (notably: never `owner`, so
@@ -99,14 +101,26 @@ async function rankedPage(Model, { filter, score, thenSort, skip, limit, load })
   return ids.map((id) => byId.get(String(id))).filter(Boolean);
 }
 
-// THE text part of every product search: the global search below AND
-// /api/products/search both use it, so they can never disagree about which
-// products match or how well. Returns null when there's nothing to search
-// for (no text), otherwise:
-//   filter → the condition to add to a query (which products match)
-//   score  → the points expression for rankedPage (how well)
-//
-// A product matches when the text appears in, for these points:
+// --- Several words (Step 19.9) --------------------------------------------
+// What was typed is split into words (searchWords: at most 5, repeats
+// dropped). Each word gets its OWN conditions and points (the functions
+// below), and then:
+//   - a result must match EVERY word ($and), but each word may match a
+//     different field: "electronics rimal" = a category word + an area word;
+//   - the points of all the words are added up;
+//   - with 2+ words, a name holding the WHOLE phrase gets bonus points, so
+//     typing a name exactly ("water bottle") puts it above "Bottle for Water".
+// With ONE word there's no bonus and no $and, so a one-word search behaves
+// exactly as before.
+function combineWords(perWord, phraseBonus) {
+  const filter = perWord.length === 1 ? perWord[0].filter : { $and: perWord.map((w) => w.filter) };
+  const scores = perWord.map((w) => w.score);
+  if (perWord.length > 1) scores.push(phraseBonus);
+  return { filter, score: scores.length === 1 ? scores[0] : { $add: scores } };
+}
+
+// ONE word of a product search: which products it matches, and for how many
+// points. A product matches when the word appears in:
 //   - its English or Arabic NAME                                     3
 //   - its CATEGORY's name ("electronics" finds every product in
 //     Electronics, even though no product name says so)              2
@@ -116,10 +130,7 @@ async function rankedPage(Model, { filter, score, thenSort, skip, limit, load })
 //
 // The category part needs one small lookup first (which categories match?),
 // then becomes a plain "category is one of these ids" condition.
-async function productTextSearch(q) {
-  const rx = searchPattern(q); // null = nothing to search for yet
-  if (!rx) return null;
-
+async function productWordSearch(rx) {
   const categoryIds = await matchingCategoryIds(rx);
   return {
     filter: {
@@ -138,6 +149,23 @@ async function productTextSearch(q) {
       ],
     },
   };
+}
+
+// THE text part of every product search: the global search below AND
+// /api/products/search both use it, so they can never disagree about which
+// products match or how well. Returns null when there's nothing to search
+// for (no text), otherwise:
+//   filter → the condition to add to a query (which products match)
+//   score  → the points expression for rankedPage (how well)
+// Every word's lookups run at the same time.
+async function productTextSearch(q) {
+  const words = searchWords(q);
+  if (words.length === 0) return null;
+
+  const perWord = await Promise.all(words.map(productWordSearch));
+  const phrase = searchPattern(q);
+  const phraseBonus = points(3, { $or: [fieldMatches("$name", phrase), fieldMatches("$nameAr", phrase)] });
+  return combineWords(perWord, phraseBonus);
 }
 
 // Products: matched and scored by productTextSearch above, best match first.
@@ -198,8 +226,8 @@ async function matchingAreaPatterns(rx) {
   return names.map((name) => new RegExp(escapeRegex(name), "i"));
 }
 
-// THE text part of the shop search, the shop twin of productTextSearch (same
-// { filter, score } answer). A shop matches when the text is in, for these
+// ONE word of a shop search, the shop twin of productWordSearch (same
+// { filter, score } answer). A shop matches when the word is in, for these
 // points (added up):
 //   - its NAME                                                        4
 //   - its CATEGORY's name (filed under "Electronics"), OR the
@@ -210,11 +238,8 @@ async function matchingAreaPatterns(rx) {
 //   - its DESCRIPTION                                                 1
 // The shop's own name scores highest (4, not 3 like a product's) because a
 // shop has more ways to match: typing a shop's name should always put that
-// shop first. Every lookup runs at the same time; they're small queries.
-async function shopTextSearch(q) {
-  const rx = searchPattern(q); // null = nothing to search for yet
-  if (!rx) return null;
-
+// shop first. The lookups run at the same time; they're small queries.
+async function shopWordSearch(rx) {
   const [categoryIds, ownerIds, areaPatterns] = await Promise.all([
     matchingCategoryIds(rx),
     User.distinct("_id", { role: "seller", name: rx }),
@@ -253,6 +278,18 @@ async function shopTextSearch(q) {
       ],
     },
   };
+}
+
+// THE text part of the shop search, the shop twin of productTextSearch: split
+// into words, each word scored by shopWordSearch, combined by combineWords.
+// The whole-phrase bonus is the shop's name weight (4).
+async function shopTextSearch(q) {
+  const words = searchWords(q);
+  if (words.length === 0) return null;
+
+  const perWord = await Promise.all(words.map(shopWordSearch));
+  const phraseBonus = points(4, fieldMatches("$name", searchPattern(q)));
+  return combineWords(perWord, phraseBonus);
 }
 
 // Shops: matched and scored by shopTextSearch above. Only ACTIVE shops are
