@@ -6008,6 +6008,92 @@ async function main() {
     );
     check("(setup) the shop in the hidden category exists", !!zRetiredCatShop);
 
+    // ============ Search: best match first ============
+    // Step 19.8. Now that more fields match, results are ranked. Points, added
+    // up: products → name 3, category 2, description 1. Shops → name 4,
+    // category or sells-in-it 3, area 2, owner 2, description 1. Ties keep the
+    // old order (products: A→Z in the global search, newest in
+    // /api/products/search; shops: best-rated).
+    console.log("\nSearch: best match first");
+
+    const rankCat = await Category.create({ name: "Qrank Home", nameAr: "منزل قيو", slug: "qrank-home" });
+    // Created in this order on purpose, so "newest first" is NOT the ranked order.
+    const pNameAndDesc = await Product.create({ name: "Qrank Teapot", nameAr: "إبريق", description: "The qrank style", category: category._id }); // 3 + 1
+    const pName = await Product.create({ name: "Qrank Kettle", nameAr: "غلاية", category: category._id }); // 3
+    const pCat = await Product.create({ name: "Plain Kettle R", nameAr: "غلاية عادية", category: rankCat._id }); // 2
+    const pDesc = await Product.create({ name: "Steel Kettle R", nameAr: "غلاية حديد", description: "the qrank original", category: category._id }); // 1
+    const namesOf = (items) => (items || []).map((x) => x.name).join(" | ");
+
+    r = await globalProducts("qrank");
+    check(
+      "global search: name+description, then name, then category, then description",
+      namesOf(r.body?.results) === "Qrank Teapot | Qrank Kettle | Plain Kettle R | Steel Kettle R" && r.body?.total === 4
+    );
+    check("...and the score itself is never sent", r.body?.results?.every((x) => !("_score" in x) && !("score" in x)));
+    r = await catalogSearch("qrank");
+    check(
+      "/api/products/search: best match is the default when there are search words",
+      namesOf(r.body?.products) === "Qrank Teapot | Qrank Kettle | Plain Kettle R | Steel Kettle R" && r.body?.total === 4
+    );
+    r = await catalogSearch("qrank", "&sort=relevance");
+    check("...?sort=relevance asks for the same order", namesOf(r.body?.products) === "Qrank Teapot | Qrank Kettle | Plain Kettle R | Steel Kettle R");
+    r = await catalogSearch("qrank", "&sort=newest");
+    check(
+      "...an explicit ?sort=newest still wins",
+      namesOf(r.body?.products) === "Steel Kettle R | Plain Kettle R | Qrank Kettle | Qrank Teapot"
+    );
+    r = await catalogSearch("qrank", "&sort=name");
+    check(
+      "...and so does ?sort=name",
+      namesOf(r.body?.products) === "Plain Kettle R | Qrank Kettle | Qrank Teapot | Steel Kettle R"
+    );
+    r = await catalogSearch("qrank", `&category=${rankCat._id}`);
+    check(
+      "?category= still narrows a ranked search (the id must reach the database as a real id)",
+      namesOf(r.body?.products) === "Plain Kettle R" && r.body?.total === 1
+    );
+    r = await catalogSearch("qrank", "&limit=2&page=2");
+    check("paging a ranked search: page 2 holds ranks 3 and 4", namesOf(r.body?.products) === "Plain Kettle R | Steel Kettle R" && r.body?.total === 4);
+
+    // Ties keep each search's old order, and paging through them never repeats.
+    await Product.create({ name: "Qtie Charlie", nameAr: "تعادل ج", category: category._id });
+    await Product.create({ name: "Qtie Alpha", nameAr: "تعادل أ", category: category._id });
+    await Product.create({ name: "Qtie Bravo", nameAr: "تعادل ب", category: category._id });
+    r = await globalProducts("qtie");
+    check("equal scores: the global search keeps A→Z", namesOf(r.body?.results) === "Qtie Alpha | Qtie Bravo | Qtie Charlie");
+    r = await catalogSearch("qtie");
+    check("equal scores: /api/products/search keeps newest first", namesOf(r.body?.products) === "Qtie Bravo | Qtie Alpha | Qtie Charlie");
+    const tiePages = [];
+    for (let page = 1; page <= 3; page++) {
+      tiePages.push(namesOf((await req("GET", `/api/search?type=products&q=qtie&limit=1&page=${page}`)).body?.results));
+    }
+    check("paging one at a time through the ties: each exactly once", tiePages.join(" | ") === "Qtie Alpha | Qtie Bravo | Qtie Charlie");
+
+    // Shops. The best-RATED shop matches only by description, so it must still
+    // come last: a better match beats a better rating.
+    const rankOwner = await User.create({ name: "Qrank Owner", email: "qrankowner@test.com", passwordHash: "x", role: "seller" });
+    await Shop.create({ owner: raceSeller._id, name: "Kettle House", phone: "110", description: "qrank fans welcome", ratingAvg: 5, ratingCount: 50 }); // 1
+    await Shop.create({ owner: rankOwner._id, name: "Owner Shop R", phone: "111" }); // 2
+    await Shop.create({ owner: raceSeller._id, name: "Home Corner R", phone: "112", category: rankCat._id }); // 3, rating 0
+    const sSells = await Shop.create({ owner: raceSeller._id, name: "Family Shop R", phone: "113", ratingAvg: 4.5, ratingCount: 3 }); // 3, rating 4.5
+    await Listing.create({ shop: sSells._id, product: pCat._id, price: 30 });
+    await Shop.create({ owner: raceSeller._id, name: "Qrank Store", phone: "114" }); // 4
+
+    r = await globalShops("qrank");
+    check(
+      "shops: name, then category/sells-in-it (better rated first), then owner, then description",
+      namesOf(r.body?.results) === "Qrank Store | Family Shop R | Home Corner R | Owner Shop R | Kettle House" &&
+        r.body?.total === 5
+    );
+    check("...and still only public fields (no owner, no score)", r.body?.results?.every((s) => !("owner" in s) && !("_score" in s)));
+
+    r = await req("GET", `/api/search?q=qrank`);
+    check(
+      "the dropdown leads with the best match in each group",
+      r.body?.products?.[0]?.name === "Qrank Teapot" && r.body?.shops?.[0]?.name === "Qrank Store"
+    );
+    check("(setup) the ranked products exist", !!(pNameAndDesc && pName && pCat && pDesc));
+
     // ============ Paging when items tie on the sort order ============
     // Sorted by rating alone, every new shop ties at 0. MongoDB returns tied
     // items in no fixed order, so each page could be cut from a DIFFERENT order:

@@ -19,9 +19,9 @@
 // whole words. A text index is a future scaling optimization, not part of this.
 //
 // Built in slices: PRODUCTS (Slice 1) + SHOPS (Slice 2) + CATEGORIES (Slice 3).
-// Step 19 widened WHAT matches (productTextFilter and shopTextFilter below):
+// Step 19 widened WHAT matches (productTextSearch and shopTextSearch below):
 // descriptions, category names, what a shop sells, its owner's name, and area
-// names in Arabic.
+// names in Arabic. It also ranks the results: best match first (rankedPage).
 
 const Product = require("../models/Product");
 const Shop = require("../models/Shop");
@@ -49,55 +49,122 @@ function matchingCategoryIds(rx) {
   return Category.distinct("_id", { isActive: true, $or: [{ name: rx }, { nameAr: rx }] });
 }
 
-// THE text condition of every product search: the global search below AND
+// --- Ranking: best match first (Step 19.8) -------------------------------
+// Once a search looks at many fields, a plain A→Z order mixes strong and weak
+// matches: a product that only MENTIONS "bag" in its description would sit
+// next to one CALLED "Bag". So every match gets points, worked out by the
+// database while it searches, and the best total comes first. These three tiny
+// builders write those point rules in MongoDB's "expression" language:
+
+// "Does this field contain the search?" → true/false. A missing field (a
+// product with no description) is treated as "", so it simply doesn't match.
+function fieldMatches(field, rx) {
+  return { $regexMatch: { input: { $ifNull: [field, ""] }, regex: rx } };
+}
+
+// "Is this field one of these ids?" → true/false.
+function fieldIn(field, ids) {
+  return { $in: [{ $ifNull: [field, null] }, ids] };
+}
+
+// n points when the condition holds, else 0.
+function points(n, condition) {
+  return { $cond: [condition, n, 0] };
+}
+
+// Picks ONE PAGE of matches, best match first, then loads it.
+//   1. An aggregation (a small pipeline run inside MongoDB) keeps the matches
+//      ($match), gives each its points ($addFields), sorts by points and then
+//      by `thenSort` for ties ($sort), cuts out the page ($skip/$limit), and
+//      returns only the ids.
+//   2. `load` turns a plain find() on those ids into EXACTLY the documents the
+//      search used to return (same select, same populate), so the reply
+//      shape doesn't change and the points are never sent.
+//   3. find() gives them back in no particular order, so we put them back in
+//      ranked order.
+// GOTCHA: aggregate() does NOT turn id text into real ids the way find()
+// does. Every id in `filter` must already be a real ObjectId.
+async function rankedPage(Model, { filter, score, thenSort, skip, limit, load }) {
+  const ranked = await Model.aggregate([
+    { $match: filter },
+    { $addFields: { _score: score } },
+    { $sort: { _score: -1, ...thenSort } },
+    { $skip: skip },
+    { $limit: limit },
+    { $project: { _id: 1 } },
+  ]);
+  const ids = ranked.map((doc) => doc._id);
+  const docs = await load(Model.find({ _id: { $in: ids } }));
+  const byId = new Map(docs.map((doc) => [String(doc._id), doc]));
+  return ids.map((id) => byId.get(String(id))).filter(Boolean);
+}
+
+// THE text part of every product search: the global search below AND
 // /api/products/search both use it, so they can never disagree about which
-// products match. Returns null when there's nothing to search for (no text),
-// otherwise a condition to add to a filter.
+// products match or how well. Returns null when there's nothing to search
+// for (no text), otherwise:
+//   filter → the condition to add to a query (which products match)
+//   score  → the points expression for rankedPage (how well)
 //
-// A product matches when the text appears in:
-//   - its English or Arabic NAME,
-//   - its DESCRIPTION ("1kg bag of refined sugar"), or
-//   - its CATEGORY's name: typing "electronics" or "إلكترونيات" finds every
-//     product in Electronics, even though no product name says so.
+// A product matches when the text appears in, for these points:
+//   - its English or Arabic NAME                                     3
+//   - its CATEGORY's name ("electronics" finds every product in
+//     Electronics, even though no product name says so)              2
+//   - its DESCRIPTION ("1kg bag of refined sugar")                   1
+// Points add up: a name match that the description repeats beats a bare
+// name match.
 //
 // The category part needs one small lookup first (which categories match?),
 // then becomes a plain "category is one of these ids" condition.
-async function productTextFilter(q) {
+async function productTextSearch(q) {
   const rx = searchPattern(q); // null = nothing to search for yet
   if (!rx) return null;
 
   const categoryIds = await matchingCategoryIds(rx);
   return {
-    $or: [
-      { name: rx },
-      { nameAr: rx },
-      { description: rx },
-      { category: { $in: categoryIds } },
-    ],
+    filter: {
+      $or: [
+        { name: rx },
+        { nameAr: rx },
+        { description: rx },
+        { category: { $in: categoryIds } },
+      ],
+    },
+    score: {
+      $add: [
+        points(3, { $or: [fieldMatches("$name", rx), fieldMatches("$nameAr", rx)] }),
+        points(2, fieldIn("$category", categoryIds)),
+        points(1, fieldMatches("$description", rx)),
+      ],
+    },
   };
 }
 
-// Products: matched by productTextFilter above. Sorted A→Z for a predictable
-// type-ahead. Category populated down to name/nameAr only, like every other
-// product read.
+// Products: matched and scored by productTextSearch above, best match first.
+// Equal scores fall back to A→Z, as this search always sorted, so the
+// type-ahead stays predictable. Category populated down to name/nameAr only,
+// like every other product read.
 async function searchProducts({ q, limit, skip = 0 }) {
-  const textFilter = await productTextFilter(q);
-  if (!textFilter) return { items: [], total: 0 };
+  const text = await productTextSearch(q);
+  if (!text) return { items: [], total: 0 };
 
   // Not hidden (VISIBLE_PRODUCT) AND the text matches: every key of a filter
   // must hold, so the two conditions sit side by side.
-  const filter = { ...VISIBLE_PRODUCT, ...textFilter };
+  const filter = { ...VISIBLE_PRODUCT, ...text.filter };
   const [items, total] = await Promise.all([
-    Product.find(filter)
+    rankedPage(Product, {
+      filter,
+      score: text.score,
       // `_id` is the TIE-BREAKER. Two products can share a name, and MongoDB
       // returns tied items in no fixed order, so each page could be cut from a
       // different order: some items would appear twice and others never. `_id`
       // is unique, so with it last there are no ties and the order is the same
       // every time. Every paged list in Bastah ends its sort with `_id`.
-      .sort({ name: 1, _id: 1 })
-      .skip(skip)
-      .limit(limit)
-      .populate("category", "name nameAr"),
+      thenSort: { name: 1, _id: 1 },
+      skip,
+      limit,
+      load: (query) => query.populate("category", "name nameAr"),
+    }),
     Product.countDocuments(filter),
   ]);
   return { items, total };
@@ -131,16 +198,20 @@ async function matchingAreaPatterns(rx) {
   return names.map((name) => new RegExp(escapeRegex(name), "i"));
 }
 
-// THE text condition of the shop search, the shop twin of productTextFilter.
-// A shop matches when the text is in:
-//   - its NAME or its DESCRIPTION,
-//   - its AREA, as written, or through the Area list (Arabic area names),
-//   - its CATEGORY's name (the shop is filed under "Electronics"),
-//   - the category of something it SELLS (it lists a phone charger),
-//   - its OWNER's name. The owner's name is already public on the shop page;
-//     their id, email and phone are never searched or shown.
-// Every lookup runs at the same time; they're small queries.
-async function shopTextFilter(q) {
+// THE text part of the shop search, the shop twin of productTextSearch (same
+// { filter, score } answer). A shop matches when the text is in, for these
+// points (added up):
+//   - its NAME                                                        4
+//   - its CATEGORY's name (filed under "Electronics"), OR the
+//     category of something it SELLS (it lists a phone charger)       3
+//   - its AREA, as written or through the Area list (Arabic names)    2
+//   - its OWNER's name. Already public on the shop page; their id,
+//     email and phone are never searched or shown                     2
+//   - its DESCRIPTION                                                 1
+// The shop's own name scores highest (4, not 3 like a product's) because a
+// shop has more ways to match: typing a shop's name should always put that
+// shop first. Every lookup runs at the same time; they're small queries.
+async function shopTextSearch(q) {
   const rx = searchPattern(q); // null = nothing to search for yet
   if (!rx) return null;
 
@@ -164,30 +235,49 @@ async function shopTextFilter(q) {
   if (areaPatterns.length > 0) {
     conditions.push({ area: { $in: areaPatterns } });
   }
-  return { $or: conditions };
+
+  // The area scores the same whichever way it matched.
+  const areaMatches = {
+    $or: [fieldMatches("$area", rx), ...areaPatterns.map((p) => fieldMatches("$area", p))],
+  };
+
+  return {
+    filter: { $or: conditions },
+    score: {
+      $add: [
+        points(4, fieldMatches("$name", rx)),
+        points(3, { $or: [fieldIn("$category", categoryIds), fieldIn("$_id", sellingShopIds)] }),
+        points(2, areaMatches),
+        points(2, fieldIn("$owner", ownerIds)),
+        points(1, fieldMatches("$description", rx)),
+      ],
+    },
+  };
 }
 
-// Shops: matched by shopTextFilter above. Only ACTIVE shops are searchable (a
-// hidden shop never appears), mirroring Top Stores and the shop directory.
-// Sorted by rating (best-rated match first, ties broken by more reviews — the
-// same order as Top Stores), and projected through PUBLIC_SHOP_FIELDS so no
-// owner leaks.
+// Shops: matched and scored by shopTextSearch above. Only ACTIVE shops are
+// searchable (a hidden shop never appears), mirroring Top Stores and the shop
+// directory. Best match first; equal scores fall back to the best-RATED shop
+// (ties broken by more reviews, the same order as Top Stores). Projected
+// through PUBLIC_SHOP_FIELDS so no owner leaks.
 // Note: `description` and `owner` are matched by the DB filter but aren't in the
 // public projection, so we can FIND a shop by them without exposing them.
 async function searchShops({ q, limit, skip = 0 }) {
-  const textFilter = await shopTextFilter(q);
-  if (!textFilter) return { items: [], total: 0 };
+  const text = await shopTextSearch(q);
+  if (!text) return { items: [], total: 0 };
 
-  const filter = { isActive: true, ...textFilter };
+  const filter = { isActive: true, ...text.filter };
   const [items, total] = await Promise.all([
-    Shop.find(filter)
+    rankedPage(Shop, {
+      filter,
+      score: text.score,
       // `_id` last as the tie-breaker (see searchProducts): every new shop starts
       // at rating 0 with 0 reviews, so ties here are the normal case.
-      .sort({ ratingAvg: -1, ratingCount: -1, _id: 1 })
-      .skip(skip)
-      .limit(limit)
-      .select(PUBLIC_SHOP_FIELDS)
-      .populate("category", "name nameAr"),
+      thenSort: { ratingAvg: -1, ratingCount: -1, _id: 1 },
+      skip,
+      limit,
+      load: (query) => query.select(PUBLIC_SHOP_FIELDS).populate("category", "name nameAr"),
+    }),
     Shop.countDocuments(filter),
   ]);
   return { items, total };
@@ -209,7 +299,8 @@ async function searchCategories({ q, limit, skip = 0 }) {
 
 module.exports = {
   DROPDOWN_LIMIT,
-  productTextFilter,
+  productTextSearch,
+  rankedPage,
   searchProducts,
   searchShops,
   searchCategories,
