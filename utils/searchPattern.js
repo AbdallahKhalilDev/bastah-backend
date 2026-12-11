@@ -64,6 +64,21 @@ function searchPattern(text) {
   return new RegExp(pieces.join(OPTIONAL_MARKS), "i");
 }
 
+// The WHOLE text must match, start to end, with the same letter rules as
+// searchPattern (capitals, extra spaces, Arabic letter variants, vowel marks).
+// Used to refuse a product whose name already exists (Step 20.3): "sugar  1KG"
+// equals "Sugar 1kg", but "Brown Sugar 1kg" does not.
+//   ^ and $ = "the text starts here" and "the text ends here", so nothing may
+//   come before or after. OPTIONAL_MARKS before the $ allows vowel marks after
+//   the LAST letter too (searchPattern only allows them BETWEEN letters), so
+//   "عسل" equals a stored "عسلٌ".
+// Returns null when there's no text.
+function exactPattern(text) {
+  const pattern = searchPattern(text);
+  if (!pattern) return null;
+  return new RegExp(`^${pattern.source}${OPTIONAL_MARKS}$`, "i");
+}
+
 // At most this many words count in a search. Each word costs a few small
 // lookups (Step 19.9), so a pasted paragraph can't turn into hundreds.
 const MAX_WORDS = 5;
@@ -91,4 +106,5 @@ function searchWords(text) {
 // `require("./searchPattern")` keeps working; searchWords rides along on it.
 module.exports = searchPattern;
 module.exports.searchWords = searchWords;
+module.exports.exactPattern = exactPattern;
 module.exports.MAX_WORDS = MAX_WORDS;

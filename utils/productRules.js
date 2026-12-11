@@ -14,8 +14,10 @@
 // A seller's own price and stock are a different thing (the Listing), and they
 // can always edit those.
 const { z } = require("zod");
+const Product = require("../models/Product");
 const Listing = require("../models/Listing");
 const { getMyShopIds } = require("./sellerQueries");
+const { exactPattern } = require("./searchPattern");
 
 // Field by field. A WHITELIST: anything not listed (imageUrl, isFeatured,
 // createdBy…) is dropped by zod, so a client can never set those. The image is
@@ -103,10 +105,70 @@ async function sharedProductIds(productIds, sellerId) {
   return new Set(ids.map((id) => id.toString()));
 }
 
+// --- One product per name (Step 20.3) -----------------------------------------
+// Two products called "Sugar 1kg" would split the price comparison in two:
+// each copy shows only its own shops' prices, and a customer can't tell the
+// copies apart. So a NEW name (on create, or a rename) must not EXACTLY equal
+// the English or Arabic name of a product customers can see. "Exactly" uses
+// the search's letter rules (exactPattern): capitals, extra spaces, Arabic
+// letter variants and vowel marks don't make a name different. A LONGER name
+// is fine: "Brown Sugar" next to "Sugar". A product an admin HID doesn't
+// count, so hiding a junk product frees its name.
+//
+// `names` holds only the names to check: { name, nameAr }, either may be left
+// out (an edit checks only the names it really changes). `exceptId` is the
+// product being edited, so a product never clashes with itself.
+//
+// Returns null (the names are free) or { field, product }: which name clashed
+// ("name" or "nameAr") and the existing product, ready for the 409 reply.
+//
+// A limit we accept: two requests creating the same new name at the very
+// same moment could both pass. Closing that would need a unique index on a
+// "cleaned" copy of every name; for a slip that rare, the admin can hide one.
+async function findSameNameProduct(names, exceptId = null) {
+  const conditions = [];
+  const nameRx = names.name === undefined ? null : exactPattern(names.name);
+  const nameArRx = names.nameAr === undefined ? null : exactPattern(names.nameAr);
+  if (nameRx) conditions.push({ name: nameRx });
+  if (nameArRx) conditions.push({ nameAr: nameArRx });
+  if (conditions.length === 0) return null;
+
+  const filter = { ...VISIBLE_PRODUCT, $or: conditions };
+  if (exceptId) {
+    filter._id = { $ne: exceptId };
+  }
+
+  // If several match (old duplicates), show the OLDEST: most likely the one
+  // shops already sell. _id breaks ties, as in every sort.
+  const product = await Product.findOne(filter)
+    .sort({ createdAt: 1, _id: 1 })
+    .select("name nameAr imageUrl category unit")
+    .populate("category", "name nameAr");
+  if (!product) return null;
+
+  const field = nameRx && nameRx.test(product.name) ? "name" : "nameAr";
+  return { field, product };
+}
+
+// The 409 for a name that's taken, as one problem for next(). `details` carries
+// the existing product so the app can show its card with "Add this one to your
+// shop instead" (the seller search of Step 20.2), rather than a bare error.
+function productExistsProblem({ field, product }) {
+  const taken = field === "name" ? product.name : product.nameAr;
+  return {
+    status: 409,
+    code: "product_exists",
+    message: `"${taken}" is already in the catalog`,
+    details: { field, product },
+  };
+}
+
 module.exports = {
   VISIBLE_PRODUCT,
   createProductSchema,
   updateProductSchema,
   checkCanEditProduct,
   sharedProductIds,
+  findSameNameProduct,
+  productExistsProblem,
 };

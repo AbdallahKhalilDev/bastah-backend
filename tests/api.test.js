@@ -4058,7 +4058,7 @@ async function main() {
 
     r = await req("POST", "/api/products", {
       token: dashToken,
-      body: { name: "Edit Me Bread", nameAr: "خبز", category: category._id.toString(), unit: "loaf", createdBy: admin._id.toString() },
+      body: { name: "Edit Me Bread", nameAr: "خبز للتعديل", category: category._id.toString(), unit: "loaf", createdBy: admin._id.toString() },
     });
     const breadId = r.body?.product?._id;
     check("201, and the creator is the caller (a body `createdBy` is ignored)", r.status === 201 && r.body?.product?.createdBy === dashSeller._id.toString());
@@ -6518,6 +6518,82 @@ async function main() {
     fr = fakeRes();
     errorHandler({ status: 500, message: "boom", details: { secret: "x" } }, {}, fr, () => {});
     check("a 5xx never sends its details", fr.statusCode === 500 && !("details" in fr.body));
+
+    // ============ Duplicate product names are refused (slice 20.3) ============
+    // Two products with the same name split the price comparison in two, and a
+    // customer can't tell them apart anyway. So a product whose English OR
+    // Arabic name EXACTLY equals a visible product's name is refused, and the
+    // reply shows the existing product so the app can offer "add this one
+    // instead". "Exactly" ignores capitals, extra spaces and Arabic spelling
+    // variants, like the search. There is no override.
+    console.log("\nDuplicate product names (slice 20.3)");
+
+    const newProduct = (body, token = addToken) =>
+      req("POST", "/api/products", {
+        token,
+        body: { category: category._id.toString(), ...body },
+      });
+    const sameCount = async (name) => Product.countDocuments({ name });
+
+    r = await newProduct({ name: "Zaatar Mix 250g", nameAr: "زعتر جديد" });
+    check("the same English name → 409 product_exists", r.status === 409 && r.body?.code === "product_exists");
+    check("...details name the field and the existing product", r.body?.details?.field === "name" && r.body.details.product?._id === zaatarMix.id);
+    check(
+      "...with what a result card needs (names, photo, category name)",
+      r.body?.details?.product?.nameAr === "زعتر مخلوط" &&
+        typeof r.body.details.product.imageUrl === "string" &&
+        r.body.details.product.category?.name === "Grocery"
+    );
+    check("...and nothing is saved", (await sameCount("Zaatar Mix 250g")) === 1);
+
+    r = await newProduct({ name: "  zaatar   MIX 250G ", nameAr: "زعتر جديد" });
+    check("capitals and extra spaces don't make it different → 409", r.status === 409 && r.body?.details?.field === "name");
+
+    r = await newProduct({ name: "Mixed Thyme", nameAr: "زَعتر مخلوط" });
+    check("the same Arabic name (vowel marks typed) → 409 on nameAr", r.status === 409 && r.body?.details?.field === "nameAr" && r.body.details.product?._id === zaatarMix.id);
+
+    await Product.create({ name: "Green Oil Jar", nameAr: "زيت أخضر", category: category._id });
+    r = await newProduct({ name: "Another Green Oil", nameAr: "زيت اخضر" });
+    check("اخضر without the hamza equals أخضر → 409", r.status === 409 && r.body?.details?.field === "nameAr");
+
+    // "Variant Honey" was stored WITH vowel marks, the last one after the
+    // final letter: عسلٌ جبليٌّ
+    r = await newProduct({ name: "Mountain Honey", nameAr: "عسل جبلي" });
+    check("marks stored after the last letter still count as the same name → 409", r.status === 409 && r.body?.details?.field === "nameAr");
+
+    r = await newProduct({ name: "Zaatar Mix 250g", nameAr: "زعتر جديد" }, adminToken);
+    check("the rule is the same for an admin → 409", r.status === 409);
+
+    r = await newProduct({ name: "Brown Zaatar Mix 250g", nameAr: "زعتر بني" });
+    check("a LONGER name that contains an existing one is fine → 201", r.status === 201);
+    r = await newProduct({ name: "Zaatar Secret", nameAr: "زعتر سري" });
+    check("the name of a product an admin HID is free again → 201", r.status === 201);
+
+    // Renaming follows the same rule, for the names that actually change.
+    r = await newProduct({ name: "Fresh Thyme Bunch", nameAr: "زعتر أخضر طازج", description: "A bunch" });
+    const thymeId = r.body?.product?._id;
+    check("(setup) a product the seller created → 201", r.status === 201);
+    r = await req("PATCH", `/api/products/${thymeId}`, { token: addToken, body: { name: "Zaatar Bread" } });
+    check("renaming it to an existing name → 409 product_exists", r.status === 409 && r.body?.code === "product_exists" && r.body.details?.product?._id === zaatarBread.id);
+    r = await req("PATCH", `/api/products/${thymeId}`, { token: addToken, body: { nameAr: "خبز بالزعتر" } });
+    check("...the same for the Arabic name", r.status === 409 && r.body?.details?.field === "nameAr");
+    r = await req("PATCH", `/api/products/${thymeId}`, {
+      token: addToken,
+      body: { name: "Fresh Thyme Bunch", nameAr: "زعتر أخضر طازج", description: "A big bunch" },
+    });
+    check("the whole form sent back with its OWN names unchanged → 200", r.status === 200 && r.body?.product?.description === "A big bunch");
+    r = await req("PATCH", `/api/products/${thymeId}`, { token: addToken, body: { name: "Fresh thyme bunch" } });
+    check("changing only the capitals of its own name → 200 (it doesn't clash with itself)", r.status === 200 && r.body?.product?.name === "Fresh thyme bunch");
+
+    // Duplicates that already exist (live data has some) must not freeze
+    // their products: an unchanged name isn't checked.
+    await Product.create({ name: "Legacy Twin", nameAr: "توأم قديم", category: category._id });
+    const legacyTwin = await Product.create({ name: "Legacy Twin", nameAr: "توأم قديم", category: category._id, createdBy: addSeller._id });
+    r = await req("PATCH", `/api/products/${legacyTwin.id}`, {
+      token: addToken,
+      body: { name: "Legacy Twin", nameAr: "توأم قديم", description: "Still editable" },
+    });
+    check("an OLD duplicate can still be edited when its names don't change → 200", r.status === 200 && r.body?.product?.description === "Still editable");
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

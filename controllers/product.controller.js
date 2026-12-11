@@ -20,6 +20,8 @@ const {
   createProductSchema,
   updateProductSchema,
   checkCanEditProduct,
+  findSameNameProduct,
+  productExistsProblem,
 } = require("../utils/productRules");
 
 // The body for the admin-only "feature / un-feature" route. It's a single
@@ -55,12 +57,20 @@ async function createProduct(req, res, next) {
     return next({ status: 400, message: categoryProblem });
   }
 
-  // 3. Create the product. Only whitelisted keys are in `data`, so nothing
+  // 3. One product per name: if a visible product already has this English or
+  //    Arabic name, refuse with 409 and show it, so the seller adds THAT one to
+  //    their shop instead of making a copy (rules in utils/productRules.js).
+  const sameName = await findSameNameProduct({ name: data.name, nameAr: data.nameAr });
+  if (sameName) {
+    return next(productExistsProblem(sameName));
+  }
+
+  // 4. Create the product. Only whitelisted keys are in `data`, so nothing
   //    unexpected can slip into the document. The creator comes from the
   //    verified token, never from the body: it decides who may edit it later.
   const product = await Product.create({ ...data, createdBy: req.user.id });
 
-  // 4. Populate the category before replying, so the response shows the full
+  // 5. Populate the category before replying, so the response shows the full
   //    category document (name, nameAr…) instead of just its id — handy when
   //    testing, and what the frontend wants anyway. Then respond 201 (Created).
   await product.populate("category");
@@ -236,6 +246,20 @@ async function updateProduct(req, res, next) {
   const categoryProblem = await checkCategory(data.category, product.category);
   if (categoryProblem) {
     return next({ status: 400, message: categoryProblem });
+  }
+
+  // A rename must not take another product's name either. Only a name that
+  // really CHANGES is checked: an edit form sends every field back, and two
+  // products that were duplicates before this rule existed must still be
+  // editable. A change of capitals only is checked too, but never clashes
+  // with the product itself (it's left out of the search).
+  const changedNames = {
+    name: data.name !== undefined && data.name !== product.name ? data.name : undefined,
+    nameAr: data.nameAr !== undefined && data.nameAr !== product.nameAr ? data.nameAr : undefined,
+  };
+  const sameName = await findSameNameProduct(changedNames, product._id);
+  if (sameName) {
+    return next(productExistsProblem(sameName));
   }
 
   // Only whitelisted keys are in `data`. Old orders are NOT affected by a
