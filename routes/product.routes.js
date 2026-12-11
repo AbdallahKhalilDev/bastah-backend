@@ -11,8 +11,11 @@ const {
   getNewArrivals,
   setFeatured,
   updateProduct,
+  uploadProductImage,
+  removeProductImage,
 } = require("../controllers/product.controller");
 const { listProductListings } = require("../controllers/listing.controller");
+const { receivePhoto } = require("../utils/images");
 
 const router = express.Router();
 
@@ -70,6 +73,26 @@ router.patch(
   auth,
   requireRole("admin"),
   asyncHandler(setFeatured)
+);
+
+// The product's photo (Step 20.4). Upload or replace it with POST (a form with
+// the photo in a field named "image"), remove it with DELETE. Who may do it is
+// decided in the controller, with the same rule as editing the product.
+// receivePhoto (multer) reads the uploaded file into memory and refuses one
+// over 5 MB; it runs AFTER auth, so nobody without a valid login gets to send
+// us megabytes.
+router.post(
+  "/:id/image",
+  auth,
+  requireRole("seller", "admin"),
+  receivePhoto,
+  asyncHandler(uploadProductImage)
+);
+router.delete(
+  "/:id/image",
+  auth,
+  requireRole("seller", "admin"),
+  asyncHandler(removeProductImage)
 );
 
 module.exports = router;

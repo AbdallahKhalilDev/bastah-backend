@@ -1,10 +1,18 @@
 const mongoose = require("mongoose");
 const { z } = require("zod");
 const Product = require("../models/Product");
+const Image = require("../models/Image");
 const parsePagination = require("../utils/pagination");
 const homeQueries = require("../utils/homeQueries");
 const { productSearchPage } = require("../utils/searchQueries");
 const { checkCategory } = require("../utils/shopRules");
+const { DEFAULT_PRODUCT_IMAGE } = require("../utils/productImages");
+const {
+  PHOTO_REQUIRED,
+  processImage,
+  uploadedImageUrl,
+  deleteUploadedImage,
+} = require("../utils/images");
 
 // --- Input validation ---------------------------------------------------
 // The product field rules live in utils/productRules.js, shared by create and
@@ -218,20 +226,9 @@ async function setFeatured(req, res, next) {
 //                                   dashboard can say "ask an admin"
 // Same order as editing a shop: find it, check it's yours, then read the body.
 async function updateProduct(req, res, next) {
-  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
-    return next({ status: 400, message: "Invalid product id" });
-  }
-
-  // "+createdBy" asks for the field the schema hides from every other read
-  // (select: false). The permission check needs it.
-  const product = await Product.findById(req.params.id).select("+createdBy");
-  if (!product) {
-    return next({ status: 404, message: "Product not found" });
-  }
-
-  const notAllowed = await checkCanEditProduct(product, req.user);
-  if (notAllowed) {
-    return next(notAllowed);
+  const { problem, product } = await loadEditableProduct(req);
+  if (problem) {
+    return next(problem);
   }
 
   const result = updateProductSchema.safeParse(req.body);
@@ -270,6 +267,126 @@ async function updateProduct(req, res, next) {
   res.json({ product });
 }
 
+// The first three checks of every product CHANGE (edit, photo upload, photo
+// removal), in one place so they always run in the same order:
+//   1. the id in the URL is well-formed      → else 400
+//   2. the product exists                    → else 404
+//   3. this user may change it               → else 403 (the rule lives in
+//      checkCanEditProduct: admins always; the creator while no other seller's
+//      shop sells it)
+// Returns { problem } or { product }. The product comes WITH its creator
+// ("+createdBy" asks for the field the schema hides from every other read),
+// because the permission check needs it.
+async function loadEditableProduct(req) {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return { problem: { status: 400, message: "Invalid product id" } };
+  }
+  const product = await Product.findById(req.params.id).select("+createdBy");
+  if (!product) {
+    return { problem: { status: 404, message: "Product not found" } };
+  }
+  const notAllowed = await checkCanEditProduct(product, req.user);
+  if (notAllowed) {
+    return { problem: notAllowed };
+  }
+  return { product };
+}
+
+// The 409 for two photo changes on the same product at the same moment.
+const IMAGE_CHANGED = {
+  status: 409,
+  code: "image_changed",
+  message: "The photo was just changed by someone else. Refresh and try again",
+};
+
+// Switches a product's photo address from the one we READ to `newUrl`, but
+// only if nobody changed it in between: the filter includes the address we
+// read, so if another upload got there first, nothing matches and we get null
+// back (the same idea as the checkout claim in Step 18). Returns the updated
+// product, category filled in, or null.
+//
+// `{ new: true }` = give back the product AFTER the change, not before.
+//
+// One detail: a product saved before imageUrl had a default has NOTHING
+// stored. Mongoose shows it the default in memory, but a filter on the
+// default text wouldn't match the missing field. `null` in a filter matches
+// both "null" and "not there at all", so for the placeholder we accept either.
+async function switchProductImage(product, newUrl) {
+  const asRead =
+    product.imageUrl === DEFAULT_PRODUCT_IMAGE ? { $in: [DEFAULT_PRODUCT_IMAGE, null] } : product.imageUrl;
+  return Product.findOneAndUpdate(
+    { _id: product._id, imageUrl: asRead },
+    { $set: { imageUrl: newUrl } },
+    { new: true }
+  ).populate("category", "name nameAr");
+}
+
+// POST /api/products/:id/image   (multipart/form-data, the photo in field "image")
+// Seller or admin, with the same rule as editing the product (Step 20.4). The
+// route's receivePhoto middleware has already read the file into memory and
+// refused one over 5 MB. Here:
+//   1. the usual checks (id, exists, may change it)
+//   2. a photo was actually sent                         → else 400 image_required
+//   3. check, turn upright, shrink, convert to WebP      → else 400/413
+//   4. store it (Image), then point the product at it, unless someone changed
+//      the photo meanwhile (→ 409 image_changed, and our new photo is deleted)
+//   5. delete the photo it REPLACED, if that was an upload
+// Replies { product }, like an edit.
+async function uploadProductImage(req, res, next) {
+  const { problem, product } = await loadEditableProduct(req);
+  if (problem) {
+    return next(problem);
+  }
+  if (!req.file) {
+    return next(PHOTO_REQUIRED);
+  }
+
+  const processed = await processImage(req.file.buffer, "product");
+  if (processed.problem) {
+    return next(processed.problem);
+  }
+
+  const image = await Image.create({ ...processed.image, purpose: "product", uploadedBy: req.user.id });
+  const updated = await switchProductImage(product, uploadedImageUrl(image._id));
+  if (!updated) {
+    await Image.deleteOne({ _id: image._id });
+    return next(IMAGE_CHANGED);
+  }
+
+  await deleteUploadedImage(product.imageUrl);
+  res.json({ product: updated });
+}
+
+// DELETE /api/products/:id/image
+// Same people as above. Puts the product back on the "no photo yet"
+// placeholder and deletes its uploaded photo. Already on the placeholder →
+// 200 with nothing to do, so pressing "remove" twice is harmless.
+//
+// A COMMITTED photo (a file in public/images/products/) can be removed too,
+// but `npm run seed:product-images` links it again on its next run, because
+// the file still matches the product's name. To get rid of one for good,
+// delete or rename the file.
+async function removeProductImage(req, res, next) {
+  const { problem, product } = await loadEditableProduct(req);
+  if (problem) {
+    return next(problem);
+  }
+
+  if (product.imageUrl === DEFAULT_PRODUCT_IMAGE) {
+    // Read it again for the reply, without the creator the check needed.
+    const unchanged = await Product.findById(product._id).populate("category", "name nameAr");
+    return res.json({ product: unchanged });
+  }
+
+  const updated = await switchProductImage(product, DEFAULT_PRODUCT_IMAGE);
+  if (!updated) {
+    return next(IMAGE_CHANGED);
+  }
+
+  await deleteUploadedImage(product.imageUrl);
+  res.json({ product: updated });
+}
+
 module.exports = {
   createProduct,
   listProducts,
@@ -279,4 +396,6 @@ module.exports = {
   getNewArrivals,
   setFeatured,
   updateProduct,
+  uploadProductImage,
+  removeProductImage,
 };

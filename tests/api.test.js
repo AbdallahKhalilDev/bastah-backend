@@ -32,6 +32,7 @@ const { execFile } = require("child_process");
 const mongoose = require("mongoose");
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
+const sharp = require("sharp");
 const app = require("../app");
 const { missingEnv } = require("../config/env");
 const errorHandler = require("../middleware/errorHandler");
@@ -104,6 +105,7 @@ async function main() {
   const Order = require("../models/Order");
   const Area = require("../models/Area");
   const Notification = require("../models/Notification");
+  const Image = require("../models/Image");
   await Promise.all([
     Notification.init(),
     Listing.init(),
@@ -6594,6 +6596,182 @@ async function main() {
       body: { name: "Legacy Twin", nameAr: "توأم قديم", description: "Still editable" },
     });
     check("an OLD duplicate can still be edited when its names don't change → 200", r.status === 200 && r.body?.product?.description === "Still editable");
+
+    // ============ Product photos: upload and remove (slice 20.4) ============
+    // A seller (or admin) uploads a photo; the server checks it really is a
+    // JPEG/PNG/WebP, turns it upright, shrinks it to 800×800 on white, converts
+    // it to WebP, removes every bit of hidden data (like the phone's GPS
+    // position) and stores it in MongoDB. Render deletes files written while
+    // the server runs, so the database is the only safe place.
+    console.log("\nPOST/DELETE /api/products/:id/image (photo uploads, slice 20.4)");
+
+    // An upload is sent as multipart/form-data (a "form with a file"), not
+    // JSON, so req() can't send it. FormData and Blob are built into Node.
+    async function sendPhoto(method, path, { token, file, filename = "photo.jpg", type = "image/jpeg", field = "image" } = {}) {
+      const headers = { "X-Forwarded-For": nextFakeIp() };
+      if (token) headers.Authorization = "Bearer " + token;
+      const form = new FormData();
+      if (file) form.append(field, new Blob([file], { type }), filename);
+      const res = await fetch(base + path, { method, headers, body: form });
+      let json = null;
+      try {
+        json = await res.json();
+      } catch {
+        /* no JSON body */
+      }
+      return { status: res.status, body: json };
+    }
+    // (A missing url or unreadable bytes give a harmless answer, so a broken
+    // upload shows up as a failed check instead of stopping the whole run.)
+    const fetchImage = async (url) => {
+      const res = await fetch(base + (url || "/images/uploads/missing"));
+      return { status: res.status, headers: res.headers, bytes: Buffer.from(await res.arrayBuffer()) };
+    };
+    const imageMeta = (bytes) => sharp(bytes).metadata().catch(() => ({}));
+    // The colour of one pixel, as [red, green, blue].
+    const pixelAt = async (bytes, x, y) => {
+      try {
+        const { data, info } = await sharp(bytes).raw().toBuffer({ resolveWithObject: true });
+        const i = (y * info.width + x) * info.channels;
+        return [data[i], data[i + 1], data[i + 2]];
+      } catch {
+        return [0, 0, 0];
+      }
+    };
+    const isWhite = (rgb) => rgb.every((v) => v > 245);
+    const isRed = (rgb) => rgb[0] > 180 && rgb[1] < 40 && rgb[2] < 40;
+    // EXIF keeps GPS data behind the tag number 0x8825 ("GPSInfo").
+    const hasGpsTag = (exif) => !!exif && (exif.includes(Buffer.from([0x88, 0x25])) || exif.includes(Buffer.from([0x25, 0x88])));
+    const UPLOAD_URL = /^\/images\/uploads\/[0-9a-f]{24}\.webp$/;
+
+    // A WIDE red photo that the phone flagged "turn 90° to view" (orientation
+    // 6, the usual portrait photo), with a GPS position in it.
+    const phonePhoto = await sharp({ create: { width: 1200, height: 600, channels: 3, background: { r: 220, g: 0, b: 0 } } })
+      .jpeg()
+      .withExif({ IFD3: { GPSLatitudeRef: "N", GPSLatitude: "31/1 30/1 0/1" } })
+      .withMetadata({ orientation: 6 })
+      .toBuffer();
+    const phoneMeta = await sharp(phonePhoto).metadata();
+    check("(setup) the test photo is flagged 'turn 90°' and carries GPS data", phoneMeta.orientation === 6 && hasGpsTag(phoneMeta.exif));
+    const seeThroughPng = await sharp({ create: { width: 200, height: 200, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } }).png().toBuffer();
+    const tinyGif = await sharp({ create: { width: 10, height: 10, channels: 3, background: "#00ff00" } }).gif().toBuffer();
+    const hugePhoto = await sharp({ create: { width: 9000, height: 9000, channels: 3, background: "#000000" } }).jpeg({ quality: 10 }).toBuffer();
+
+    const photoJar = await Product.create({ name: "Photo Test Jar", nameAr: "مرطبان تجربة", category: category._id, createdBy: addSeller._id });
+    const jarImageUrl = (id = photoJar.id) => `/api/products/${id}/image`;
+    const imagesBefore = await Image.countDocuments();
+
+    r = await sendPhoto("POST", jarImageUrl(), { file: phonePhoto });
+    check("no token → 401", r.status === 401);
+    r = await sendPhoto("POST", jarImageUrl(), { token: customerToken, file: phonePhoto });
+    check("a customer → 403", r.status === 403);
+    r = await sendPhoto("POST", jarImageUrl("abc"), { token: addToken, file: phonePhoto });
+    check("an invalid product id → 400", r.status === 400 && r.body?.error === "Invalid product id");
+    r = await sendPhoto("POST", jarImageUrl(FAKE_ID), { token: addToken, file: phonePhoto });
+    check("an unknown product → 404", r.status === 404);
+    r = await sendPhoto("POST", jarImageUrl(zaatarMix.id), { token: addToken, file: phonePhoto });
+    check("a product the seller may not edit → 403 (the same rule as renaming it)", r.status === 403 && r.body?.error === "You can only edit products you added");
+
+    r = await req("POST", jarImageUrl(), { token: addToken, body: {} });
+    check("no photo at all (a JSON body) → 400 image_required", r.status === 400 && r.body?.code === "image_required");
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: phonePhoto, field: "photo" });
+    check("the photo in a field not named `image` → 400 image_required", r.status === 400 && r.body?.code === "image_required");
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: Buffer.from("this is not a photo"), filename: "cat.jpg" });
+    check("a text file named .jpg → 400 invalid_image (the content counts, not the name)", r.status === 400 && r.body?.code === "invalid_image");
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: tinyGif, filename: "x.gif", type: "image/gif" });
+    check("a GIF → 400 invalid_image (JPEG, PNG or WebP only)", r.status === 400 && r.body?.code === "invalid_image");
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: Buffer.alloc(6 * 1024 * 1024, 1) });
+    check("over 5 MB → 413 image_too_large", r.status === 413 && r.body?.code === "image_too_large");
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: hugePhoto });
+    check(
+      "a small file that unpacks into 81 megapixels → 413 image_too_large",
+      hugePhoto.length < 1024 * 1024 && r.status === 413 && r.body?.code === "image_too_large"
+    );
+    check("...none of the refused uploads stored anything", (await Image.countDocuments()) === imagesBefore);
+
+    // --- the real upload ---
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: phonePhoto });
+    const firstPhotoUrl = r.body?.product?.imageUrl;
+    check("the creator uploads a photo → 200, imageUrl is an /images/uploads/ path", r.status === 200 && UPLOAD_URL.test(firstPhotoUrl || ""));
+    check("...the reply is the updated product (category name filled in, creator not shown)", r.body?.product?.category?.name === "Grocery" && r.body.product.createdBy === undefined);
+    r = await req("GET", `/api/products/${photoJar.id}`);
+    check("...the public product page shows the new photo", r.body?.product?.imageUrl === firstPhotoUrl);
+
+    let served = await fetchImage(firstPhotoUrl);
+    check("the photo is served → 200 image/webp", served.status === 200 && served.headers.get("content-type") === "image/webp");
+    check(
+      "...cached by browsers for a year (a replaced photo gets a NEW address)",
+      /max-age=31536000/.test(served.headers.get("cache-control") || "") && /immutable/.test(served.headers.get("cache-control") || "")
+    );
+    check("...and the browser is told not to guess another file type", served.headers.get("x-content-type-options") === "nosniff");
+    let servedMeta = await imageMeta(served.bytes);
+    check("...it's a real WebP, 800×800", servedMeta.format === "webp" && servedMeta.width === 800 && servedMeta.height === 800);
+    check("...with NO hidden data left (no EXIF, so no GPS position)", servedMeta.exif === undefined && !hasGpsTag(served.bytes));
+    check(
+      "...turned upright: the wide photo now stands tall, white on the sides",
+      isWhite(await pixelAt(served.bytes, 50, 400)) && isRed(await pixelAt(served.bytes, 400, 50))
+    );
+    check("...and small (under 100 KB)", served.bytes.length < 100 * 1024);
+
+    // --- replacing it ---
+    r = await sendPhoto("POST", jarImageUrl(), { token: addToken, file: seeThroughPng, filename: "clear.png", type: "image/png" });
+    const secondPhotoUrl = r.body?.product?.imageUrl;
+    check("uploading again → 200, a NEW address", r.status === 200 && UPLOAD_URL.test(secondPhotoUrl || "") && secondPhotoUrl !== firstPhotoUrl);
+    served = await fetchImage(firstPhotoUrl);
+    check("...the old photo is deleted (its address → 404)", served.status === 404);
+    check("...so the product still holds just one stored photo", (await Image.countDocuments()) === imagesBefore + 1);
+    served = await fetchImage(secondPhotoUrl);
+    servedMeta = await imageMeta(served.bytes);
+    check(
+      "a see-through PNG becomes a product photo on white (nothing see-through)",
+      servedMeta.hasAlpha === false && isWhite(await pixelAt(served.bytes, 400, 400))
+    );
+
+    // `npm run seed:product-images` used to put every product without a
+    // committed photo file back on the placeholder. It must never wipe uploads.
+    const photoSeedRun = await runImageSeed();
+    check(
+      "the image seed leaves an uploaded photo alone",
+      photoSeedRun.code === 0 && (await Product.findById(photoJar._id))?.imageUrl === secondPhotoUrl
+    );
+
+    // --- removing it ---
+    r = await sendPhoto("DELETE", jarImageUrl());
+    check("remove: no token → 401", r.status === 401);
+    r = await req("DELETE", jarImageUrl(), { token: tokenFor(rivalSeller) });
+    check("remove: a seller who may not edit it → 403", r.status === 403);
+    r = await req("DELETE", jarImageUrl(), { token: addToken });
+    check("remove → 200, back on the placeholder", r.status === 200 && r.body?.product?.imageUrl === "/images/products/default.jpg");
+    served = await fetchImage(secondPhotoUrl);
+    check("...and the stored photo is deleted", served.status === 404 && (await Image.countDocuments()) === imagesBefore);
+    r = await req("DELETE", jarImageUrl(), { token: addToken });
+    check("remove again → 200, nothing to do", r.status === 200 && r.body?.product?.imageUrl === "/images/products/default.jpg");
+
+    // An admin may set the photo of any product (here, one with no creator).
+    r = await sendPhoto("POST", jarImageUrl(zaatarMix.id), { token: adminToken, file: phonePhoto });
+    check("an admin uploads a photo for any product → 200", r.status === 200 && UPLOAD_URL.test(r.body?.product?.imageUrl || ""));
+
+    served = await fetchImage("/images/uploads/not-an-image.webp");
+    check("a made-up photo address → 404", served.status === 404);
+    served = await fetchImage(`/images/uploads/${FAKE_ID}.webp`);
+    check("a well-formed address that matches no photo → 404", served.status === 404);
+
+    // Three uploads for the same product at the same moment. Each one replaces
+    // whatever photo it SAW; one that loses the race gets 409 image_changed
+    // and its own photo is deleted. Either way, exactly one photo is left.
+    const imagesBeforeRace = await Image.countDocuments();
+    const photoRace = await Promise.all([1, 2, 3].map(() => sendPhoto("POST", jarImageUrl(), { token: addToken, file: phonePhoto })));
+    const photoRaceStatuses = photoRace.map((x) => x.status);
+    check(
+      "3 uploads at once → each one 200 or 409 image_changed",
+      photoRaceStatuses.includes(200) && photoRace.every((x) => x.status === 200 || (x.status === 409 && x.body?.code === "image_changed"))
+    );
+    const jarAfterRace = await Product.findById(photoJar._id);
+    served = await fetchImage(jarAfterRace.imageUrl);
+    check(
+      "...and exactly ONE stored photo is left, the one the product shows",
+      (await Image.countDocuments()) === imagesBeforeRace + 1 && served.status === 200
+    );
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

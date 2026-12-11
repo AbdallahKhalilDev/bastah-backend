@@ -17,6 +17,7 @@ const adminRoutes = require("./routes/admin.routes");
 const sellerRoutes = require("./routes/seller.routes");
 const notificationRoutes = require("./routes/notification.routes");
 const offerRoutes = require("./routes/offer.routes");
+const imageRoutes = require("./routes/image.routes");
 const errorHandler = require("./middleware/errorHandler");
 
 const app = express();
@@ -50,6 +51,12 @@ app.use(express.json());
 // maxAge "7d" lets phones/browsers keep an image for a week instead of re-downloading
 // it — it saves Render bandwidth. So when REPLACING a photo, give it a new file name.
 // A missing file falls through to the 404 handler below.
+//
+// UPLOADED photos (Step 20.4) can't be files: Render would delete them. They're
+// stored in MongoDB and sent by a small route at /images/uploads/<id>.webp. It's
+// registered FIRST, so an upload address never makes express.static look for a
+// file on disk.
+app.use("/images/uploads", imageRoutes);
 app.use(
   "/images",
   express.static(path.join(__dirname, "public", "images"), { maxAge: "7d" })

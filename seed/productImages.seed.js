@@ -5,6 +5,9 @@
 //   "Men's T-Shirt"     -> men-s-t-shirt.webp
 //   "Vitamin C Tablets" -> vitamin-c-tablets.webp
 // For each product, in this order:
+//   0. a photo someone UPLOADED (an /images/uploads/ address, Step 20.4) always
+//      stays: it's newer than any file here, and it was chosen on purpose. The
+//      product is skipped entirely, so this script can never wipe an upload;
 //   1. a file matching its name wins;
 //   2. otherwise, if it ALREADY has a photo whose file still exists, it keeps
 //      it. That's what happens after a rename (Step 17): "Kids' Toy Car" renamed
@@ -35,6 +38,7 @@ const {
   DEFAULT_IMAGE_FILE,
   DEFAULT_PRODUCT_IMAGE,
 } = require("../utils/productImages");
+const { uploadedImageId } = require("../utils/images");
 
 // Only real image files count (this skips stray files like .DS_Store).
 const IMAGE_EXTENSIONS = new Set([".webp", ".jpg", ".jpeg", ".png", ".svg"]);
@@ -77,12 +81,23 @@ async function seedProductImages() {
   let updated = 0;
   const withPhoto = [];
   const keptPhoto = [];
+  const uploaded = [];
   const onDefault = [];
   const matchedSlugs = new Set();
 
   for (const product of products) {
     const slug = slugify(product.name);
     const file = fileBySlug.get(slug);
+
+    // Rule 0: an uploaded photo is never touched. If a file ALSO matches this
+    // product's name, it counts as "in use" (no typo warning below), it's just
+    // not the one shown.
+    if (uploadedImageId(product.imageUrl)) {
+      if (file) matchedSlugs.add(slug);
+      uploaded.push(product.name);
+      continue;
+    }
+
     const currentFile = existingPhotoFile(product.imageUrl, photoFiles);
     let imageUrl;
 
@@ -117,11 +132,13 @@ async function seedProductImages() {
 
   console.log(
     `\n${products.length} products: ${withPhoto.length} with their own photo, ` +
-      `${keptPhoto.length} kept their photo after a rename, ${onDefault.length} on the placeholder.`
+      `${keptPhoto.length} kept their photo after a rename, ${uploaded.length} with an uploaded photo (left alone), ` +
+      `${onDefault.length} on the placeholder.`
   );
   console.log(`Updated ${updated} product(s) this run.`);
   if (withPhoto.length) console.log(`\nWith a photo:\n  ${withPhoto.join("\n  ")}`);
   if (keptPhoto.length) console.log(`\nKept their photo (renamed since it was linked):\n  ${keptPhoto.join("\n  ")}`);
+  if (uploaded.length) console.log(`\nUploaded photos (never changed by this script):\n  ${uploaded.join("\n  ")}`);
   if (onDefault.length) console.log(`\nStill on the placeholder (add a file to give them a photo):\n  ${onDefault.join("\n  ")}`);
 
   await mongoose.disconnect();

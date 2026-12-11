@@ -24,13 +24,15 @@
     "express-rate-limit": "8.7.3",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^8.5.0",
+    "multer": "2.5.0",
+    "sharp": "0.35.6",
     "zod": "^4.4.3"
   },
   "devDependencies": {
     "nodemon": "^3.1.4"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20.9"
   },
   "allowScripts": {
     "bcrypt@6.0.0": true
