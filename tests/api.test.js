@@ -7248,6 +7248,86 @@ async function main() {
     check("no dates → this month so far", r.status === 200 && r.body?.period?.to === gazaToday);
     r = await req("GET", myReportUrl("from=2025-03-10&to=2025-03-01"), { token: rc1Token });
     check("a bad period → 400 invalid_period", r.status === 400 && r.body?.code === "invalid_period");
+    // ============ Admin report (slice 20.9) ============
+    // The seller report's shape for the WHOLE marketplace (or one shop with
+    // ?shop=), plus the top 20 shops of the period. Same March 2025 orders.
+    console.log("\nGET /api/admin/reports (admin report, slice 20.9)");
+
+    const adminReportUrl = (query) => `/api/admin/reports?${query}`;
+    const MARCH_TO_11 = "from=2025-03-01&to=2025-03-11";
+
+    r = await req("GET", adminReportUrl(MARCH_TO_11));
+    check("no token → 401", r.status === 401);
+    r = await req("GET", adminReportUrl(MARCH_TO_11), { token: repSellerToken });
+    check("a seller → 403", r.status === 403);
+    r = await req("GET", adminReportUrl(MARCH_TO_11), { token: rc1Token });
+    check("a customer → 403", r.status === 403);
+    r = await req("GET", adminReportUrl(`${MARCH_TO_11}&shop=abc`), { token: adminToken });
+    check("an invalid shop id → 400", r.status === 400 && r.body?.error === "Invalid shop id");
+    r = await req("GET", adminReportUrl(`${MARCH_TO_11}&shop=${FAKE_ID}`), { token: adminToken });
+    check("an unknown shop → 404", r.status === 404 && r.body?.error === "Shop not found");
+    r = await req("GET", adminReportUrl("from=2025-03-10&to=2025-03-01"), { token: adminToken });
+    check("a bad period → 400 invalid_period", r.status === 400 && r.body?.code === "invalid_period");
+
+    r = await req("GET", adminReportUrl(MARCH_TO_11), { token: adminToken });
+    const siteRep = r.body || {};
+    check("the whole marketplace → 200, shop null", r.status === 200 && siteRep.shop === null && siteRep.period?.to === "2025-03-11");
+    check(
+      "every shop's orders: 14 (both of the seller's shops + the rival shop)",
+      siteRep.orders?.placed === 14 &&
+        JSON.stringify(siteRep.orders.byStatus) === JSON.stringify({ pending: 3, accepted: 1, ready: 0, delivering: 1, completed: 5, cancelled: 4 }) &&
+        siteRep.orders.pickup === 9 && siteRep.orders.delivery === 5
+    );
+    check("cancelled, by who", JSON.stringify(siteRep.cancelled) === JSON.stringify({ byCustomer: 1, bySeller: 1, byAdmin: 1, unknown: 1 }));
+    check(
+      "completed: 600.3 from 5 orders",
+      JSON.stringify(siteRep.completed) === JSON.stringify({ orders: 5, itemsValue: 585.3, deliveryFees: 15, total: 600.3, averageOrder: 120.06 })
+    );
+    check("timeline, products, delivery areas: the seller report's parts", siteRep.timeline?.length === 11 && siteRep.products?.[0]?.quantity === 18 && siteRep.deliveryAreas?.length === 2);
+    check(
+      "customers: 4, 3 came back (the checkout split over two shops is still one visit)",
+      JSON.stringify(siteRep.customers) === JSON.stringify({ total: 4, returning: 3 })
+    );
+    check(
+      "shops: the period's shops by total",
+      JSON.stringify((siteRep.shops || []).map((s) => [s.shop?.name, s.orders, s.completedTotal])) ===
+        JSON.stringify([["Report Rival Shop", 1, 500], ["Report Shop B", 5, 50.3], ["Report Shop A", 8, 50]])
+    );
+    check("no customer names or emails", !JSON.stringify(siteRep).includes("Report Customer") && !JSON.stringify(siteRep).includes("@test.com"));
+
+    r = await req("GET", adminReportUrl(`${MARCH_TO_11}&shop=${repShopA.id}`), { token: adminToken });
+    check("?shop= narrows it to one shop", r.status === 200 && r.body?.orders?.placed === 8 && r.body.shop?._id === repShopA.id && r.body.shop.name === "Report Shop A");
+    check(
+      "...the same numbers the seller sees for that shop",
+      JSON.stringify(r.body?.completed) === JSON.stringify({ orders: 3, itemsValue: 45, deliveryFees: 5, total: 50, averageOrder: 16.67 })
+    );
+    check("...and no shops list (it's one shop)", r.status === 200 && !("shops" in r.body));
+    const sellerSideA = await req("GET", reportUrl(`${MARCH_TO_11}&shop=${repShopA.id}`), { token: repSellerToken });
+    const sameAsSeller = (body) => JSON.stringify({ ...body, generatedAt: null });
+    check("...identical to the seller's own report for that shop (apart from generatedAt)", sameAsSeller(sellerSideA.body) === sameAsSeller(r.body));
+    r = await req("GET", adminReportUrl(`${MARCH_TO_11}&shop=${repOtherShop.id}`), { token: adminToken });
+    check("an admin may pick ANY shop", r.status === 200 && r.body?.orders?.placed === 1);
+
+    // At most 20 shops: 21 shops with one order each, worth 1 to 21.
+    const topShops = await Shop.insertMany(
+      Array.from({ length: 21 }, (_, i) => ({ owner: repOtherSeller._id, name: `Top Shop ${String(i + 1).padStart(2, "0")}`, phone: "83" }))
+    );
+    const mayDay = new Date("2025-05-01T12:00:00+03:00");
+    await Order.collection.insertMany(
+      topShops.map((shop, i) => ({
+        shop: shop._id, customer: rc1._id, contactPhone: "0599", items: [line(oil, "Report Oil", i + 1, 1)],
+        subtotal: i + 1, total: i + 1, status: "completed", createdAt: mayDay, updatedAt: mayDay,
+      }))
+    );
+    r = await req("GET", adminReportUrl("from=2025-05-01&to=2025-05-01"), { token: adminToken });
+    check("21 shops in the period → the top 20", r.body?.orders?.placed === 21 && r.body.shops?.length === 20);
+    check(
+      "...biggest total first, the smallest one left out",
+      r.body?.shops?.[0]?.shop?.name === "Top Shop 21" && r.body.shops[0].completedTotal === 21 && r.body.shops[19]?.completedTotal === 2
+    );
+
+    r = await req("GET", "/api/admin/reports", { token: adminToken });
+    check("no dates → this month so far", r.status === 200 && r.body?.period?.to === gazaToday && Array.isArray(r.body.shops));
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

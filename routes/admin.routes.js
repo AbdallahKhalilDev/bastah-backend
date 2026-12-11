@@ -22,7 +22,11 @@ const {
   setProductActive,
 } = require("../controllers/adminProduct.controller");
 const { categories, areas } = require("../controllers/adminLookup.controller");
-const { getSiteStats, listAllReviews } = require("../controllers/adminOverview.controller");
+const {
+  getSiteStats,
+  getSiteReport,
+  listAllReviews,
+} = require("../controllers/adminOverview.controller");
 const { sendAnnouncement } = require("../controllers/adminAnnouncement.controller");
 const {
   createOffer,
@@ -79,6 +83,7 @@ router.patch("/areas/:id", asyncHandler(areas.update)); // rename, hide/show
 // Overview (slice 17.9): the site-wide number cards, and every review.
 // Removing a review is the existing DELETE /api/reviews/:id.
 router.get("/stats", asyncHandler(getSiteStats));
+router.get("/reports", asyncHandler(getSiteReport)); // a report for ?from=&to=; ?shop= for one shop (slice 20.9)
 router.get("/reviews", asyncHandler(listAllReviews));
 
 // Notifications (slice 15.2): one message to the inbox of all customers, all

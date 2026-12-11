@@ -7,8 +7,8 @@
 //
 // Like the dashboard numbers, every function takes a `filter`:
 //   seller   → { shop: { $in: myShopIds } } or { shop: oneOfMyShops }
-//   customer → { customer: me }            (slice 20.8)
-//   admin    → {} or { shop: anyShop }     (slice 20.9)
+//   customer → { customer: me }
+//   admin    → {} or { shop: anyShop }
 // so the three reports can never count the same thing in different ways.
 //
 // THE ONE RULE: an order belongs to the period it was PLACED in (its
@@ -28,7 +28,8 @@ const MAX_PERIOD_DAYS = 366;
 const MAX_DAILY_DAYS = 62;
 // The products list is cut off here, so a big shop's report stays printable.
 const MAX_REPORT_PRODUCTS = 100;
-// The same for the list of shops (the customer's "where I buy" list).
+// The same for the list of shops (the customer's "where I buy", the admin's
+// top shops).
 const MAX_REPORT_SHOPS = 20;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -341,7 +342,8 @@ async function customerCounts(match) {
 }
 
 // The shops in the period, with how many orders each got and the total of its
-// completed orders, biggest total first. For a customer: "where I buy most".
+// completed orders, biggest total first. For a customer: "where I buy most";
+// for an admin: the busiest shops in the marketplace.
 //
 // Every order counts in `orders`, cancelled ones too, like `orders.placed`;
 // only the money is limited to completed orders. When totals tie (a customer
@@ -372,7 +374,8 @@ async function shopTotals(match) {
 }
 
 // The parts that only SOME reports have, by name. A report asks for the ones
-// it needs (seller: deliveryAreas + customers; customer: shops).
+// it needs (seller: deliveryAreas + customers; customer: shops; admin: all
+// three, or the seller's two for one shop).
 const EXTRA_PARTS = { deliveryAreas, customers: customerCounts, shops: shopTotals };
 
 // --- What the report endpoints call -----------------------------------------
