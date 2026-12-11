@@ -6964,6 +6964,216 @@ async function main() {
     const otherAfterRace = await Shop.findById(logoOther.shop._id);
     served = await fetchImage(otherAfterRace?.logoUrl);
     check("...and exactly one logo is stored, the one the shop shows", (await Image.countDocuments()) === imagesBeforeLogoRace + 1 && served.status === 200);
+    // ============ Seller report (slice 20.7) ============
+    // A report covers a PERIOD the seller picks (Gaza calendar days, both ends
+    // included). An order belongs to the day it was PLACED. The orders below
+    // are written straight to the database with chosen dates, in March 2025,
+    // so nothing else in this file lands in the same days. Each time is
+    // written in Gaza time: +02:00 in winter, +03:00 in summer.
+    console.log("\nGET /api/seller/reports (seller report, slice 20.7)");
+
+    const repSeller = await User.create({ name: "Report Seller", email: "report.seller@test.com", passwordHash: "x", role: "seller" });
+    const repSellerToken = tokenFor(repSeller);
+    const repShopA = await Shop.create({ owner: repSeller._id, name: "Report Shop A", phone: "80" });
+    const repShopB = await Shop.create({ owner: repSeller._id, name: "Report Shop B", phone: "81" });
+    const repOtherSeller = await User.create({ name: "Report Rival", email: "report.rival@test.com", passwordHash: "x", role: "seller" });
+    const repOtherShop = await Shop.create({ owner: repOtherSeller._id, name: "Report Rival Shop", phone: "82" });
+    const repNoShops = await User.create({ name: "Report Empty", email: "report.empty@test.com", passwordHash: "x", role: "seller" });
+    const repNorth = await Area.create({ name: "Report North", nameAr: "شمال التقرير", slug: "report-north" });
+    const repSouth = await Area.create({ name: "Report South", nameAr: "جنوب التقرير", slug: "report-south" });
+    const repCustomers = [];
+    for (const n of [1, 2, 3, 4]) {
+      repCustomers.push(await User.create({ name: `Report Customer ${n}`, email: `report.c${n}@test.com`, passwordHash: "x", role: "customer" }));
+    }
+    const [rc1, rc2, rc3, rc4] = repCustomers;
+    const rice = new mongoose.Types.ObjectId();
+    const oil = new mongoose.Types.ObjectId();
+    const sugar = new mongoose.Types.ObjectId();
+    const line = (product, productName, priceAtOrder, quantity) => ({
+      listing: new mongoose.Types.ObjectId(), product, productName, productNameAr: productName + " ع", unit: "kg", priceAtOrder, quantity,
+    });
+    // One order, placed at `when` (written with its Gaza offset).
+    const reportOrder = (shop, customer, when, items, extra = {}) => {
+      const subtotal = items.reduce((sum, l) => sum + l.priceAtOrder * l.quantity, 0);
+      const fee = extra.deliveryFee || 0;
+      return new Order({
+        shop: shop._id, customer: customer._id, contactPhone: "0599", items, subtotal, total: subtotal + fee,
+        createdAt: new Date(when), updatedAt: new Date(when), ...extra,
+      }).save({ timestamps: false });
+    };
+    const deliveryTo = (area, fee) => ({ deliveryMethod: "delivery", deliveryFee: fee, deliveryAddress: { area: area._id, details: "x" } });
+    const anOil = () => [line(oil, "Report Oil", 4.5, 1)];
+
+    // Shop A
+    await reportOrder(repShopA, rc1, "2025-03-01T23:30:00+02:00", [line(rice, "Report Rice", 10.5, 2), line(oil, "Report Oil", 4.5, 1)], { status: "completed" });
+    // 00:30 in Gaza on the 2nd is still the 1st in UTC: it must count on the 2nd.
+    await reportOrder(repShopA, rc1, "2025-03-02T00:30:00+02:00", [line(rice, "Report Rice", 10.5, 1)], { status: "completed", ...deliveryTo(repNorth, 5) });
+    await reportOrder(repShopA, rc2, "2025-03-03T10:00:00+02:00", [line(oil, "Report Oil", 4.5, 3)], { status: "cancelled", cancelledBy: "customer" });
+    await reportOrder(repShopA, rc2, "2025-03-05T10:00:00+02:00", anOil(), { status: "cancelled", cancelledBy: "seller", ...deliveryTo(repSouth, 10) });
+    // An order as old ones were stored: no deliveryMethod, no cancelledBy.
+    await Order.collection.insertOne({
+      shop: repShopA._id, customer: rc3._id, contactPhone: "0599", items: anOil(), subtotal: 4.5, total: 4.5,
+      status: "cancelled", createdAt: new Date("2025-03-05T12:00:00+02:00"), updatedAt: new Date("2025-03-05T12:00:00+02:00"),
+    });
+    await reportOrder(repShopA, rc3, "2025-03-10T23:59:00+02:00", anOil(), { status: "pending", ...deliveryTo(repNorth, 5) });
+    // Just outside the period, on both sides. The second one is still the 10th in UTC.
+    await reportOrder(repShopA, rc1, "2025-02-28T23:30:00+02:00", [line(rice, "Report Rice", 7, 1)], { status: "completed" });
+    await reportOrder(repShopA, rc1, "2025-03-11T00:30:00+02:00", [line(rice, "Report Rice", 9, 1)], { status: "completed" });
+    // Shop B. The rice was renamed by then: the report shows the latest name.
+    await reportOrder(repShopB, rc1, "2025-03-04T10:00:00+02:00", [line(rice, "Report Rice 1kg", 10, 4), line(sugar, "Report Sugar", 0.1, 3)], {
+      status: "completed", ...deliveryTo(repSouth, 10),
+    });
+    await reportOrder(repShopB, rc2, "2025-03-04T11:00:00+02:00", anOil(), { status: "accepted" });
+    await reportOrder(repShopB, rc3, "2025-03-06T10:00:00+02:00", anOil(), { status: "cancelled", cancelledBy: "admin" });
+    await reportOrder(repShopB, rc3, "2025-03-07T10:00:00+02:00", anOil(), { status: "delivering", ...deliveryTo(repNorth, 5) });
+    // Customer 4: ONE checkout that was split into two orders, one per shop
+    // (they share the moment it was placed). That's one visit, not two.
+    const rc4PlacedAt = new Date("2025-03-08T12:00:00+02:00");
+    for (const shop of [repShopA, repShopB]) {
+      await reportOrder(shop, rc4, rc4PlacedAt, anOil(), { statusHistory: [{ status: "pending", at: rc4PlacedAt, by: "customer" }] });
+    }
+    // Another seller's shop, same days: never in this seller's report.
+    await reportOrder(repOtherShop, rc1, "2025-03-02T10:00:00+02:00", [line(rice, "Report Rice", 50, 10)], { status: "completed" });
+
+    const reportUrl = (query) => `/api/seller/reports?${query}`;
+    const MARCH = "from=2025-03-01&to=2025-03-10";
+
+    r = await req("GET", reportUrl(MARCH));
+    check("no token → 401", r.status === 401);
+    r = await req("GET", reportUrl(MARCH), { token: customerToken });
+    check("a customer → 403", r.status === 403);
+    r = await req("GET", reportUrl(MARCH), { token: adminToken });
+    check("an admin → 403 (admins get their own report)", r.status === 403);
+    r = await req("GET", reportUrl(`${MARCH}&shop=${repOtherShop.id}`), { token: repSellerToken });
+    check("someone else's shop → 403", r.status === 403);
+    r = await req("GET", reportUrl(`${MARCH}&shop=abc`), { token: repSellerToken });
+    check("an invalid shop id → 400", r.status === 400 && r.body?.error === "Invalid shop id");
+
+    r = await req("GET", reportUrl(MARCH), { token: repSellerToken });
+    const rep = r.body || {};
+    check("all my shops → 200", r.status === 200);
+    check(
+      "period: from, to, by day, Gaza time",
+      rep.period?.from === "2025-03-01" && rep.period.to === "2025-03-10" && rep.period.groupBy === "day" && rep.period.timeZone === "Asia/Gaza"
+    );
+    check("shop is null when the report covers all my shops", rep.shop === null);
+    check("generatedAt says when it was made", typeof rep.generatedAt === "string" && Math.abs(Date.parse(rep.generatedAt) - Date.now()) < 60000);
+    check("12 orders placed (only the period, only my shops)", rep.orders?.placed === 12);
+    check(
+      "counted by status, every status present",
+      JSON.stringify(rep.orders?.byStatus) === JSON.stringify({ pending: 3, accepted: 1, ready: 0, delivering: 1, completed: 3, cancelled: 4 })
+    );
+    check("7 pickup (an old order with no method stored counts as pickup), 5 delivery", rep.orders?.pickup === 7 && rep.orders.delivery === 5);
+    check(
+      "cancelled: by customer / seller / admin, plus unknown (cancelled before we recorded who)",
+      JSON.stringify(rep.cancelled) === JSON.stringify({ byCustomer: 1, bySeller: 1, byAdmin: 1, unknown: 1 })
+    );
+    check(
+      "completed orders: items 76.3 + delivery 15 = 91.3, average 30.43",
+      JSON.stringify(rep.completed) === JSON.stringify({ orders: 3, itemsValue: 76.3, deliveryFees: 15, total: 91.3, averageOrder: 30.43 })
+    );
+    const repDays = rep.timeline || [];
+    check("timeline: one row per day, 10 days, in order", repDays.length === 10 && repDays[0]?.date === "2025-03-01" && repDays[9]?.date === "2025-03-10");
+    check("23:30 Gaza time on the 1st counts on the 1st", JSON.stringify(repDays[0]) === JSON.stringify({ date: "2025-03-01", placed: 1, completed: 1, completedTotal: 25.5 }));
+    check("00:30 Gaza time on the 2nd counts on the 2nd (it was still the 1st in UTC)", repDays[1]?.placed === 1 && repDays[1].completedTotal === 15.5);
+    check("a day with no orders is there, with zeros", JSON.stringify(repDays[8]) === JSON.stringify({ date: "2025-03-09", placed: 0, completed: 0, completedTotal: 0 }));
+    check("23:59 on the last day counts", repDays[9]?.placed === 1);
+    check("the timeline adds up to the orders placed", repDays.reduce((s, d) => s + d.placed, 0) === 12);
+    check(
+      "products: from completed orders only, most value first",
+      JSON.stringify((rep.products || []).map((p) => [p.productName, p.quantity, p.value])) ===
+        JSON.stringify([["Report Rice 1kg", 7, 71.5], ["Report Oil", 1, 4.5], ["Report Sugar", 3, 0.3]])
+    );
+    check(
+      "...each with its id, Arabic name and unit",
+      rep.products?.[0]?.product === rice.toString() && rep.products[0].productNameAr === "Report Rice 1kg ع" && rep.products[0].unit === "kg"
+    );
+    check(
+      "delivery areas: completed deliveries, with the area's names",
+      JSON.stringify((rep.deliveryAreas || []).map((a) => [a.area?.name, a.area?.nameAr, a.orders, a.fees])) ===
+        JSON.stringify([["Report South", "جنوب التقرير", 1, 10], ["Report North", "شمال التقرير", 1, 5]])
+    );
+    check("...their fees add up to the completed delivery fees", (rep.deliveryAreas || []).reduce((s, a) => s + a.fees, 0) === rep.completed?.deliveryFees);
+    check(
+      "customers: 4, 3 came back (one checkout split over two shops is ONE visit)",
+      JSON.stringify(rep.customers) === JSON.stringify({ total: 4, returning: 3 })
+    );
+    const repText = JSON.stringify(rep);
+    check("no customer names, emails or ids in the report", !repText.includes("Report Customer") && !repText.includes("@test.com") && !repText.includes(rc1.id));
+
+    r = await req("GET", reportUrl(`${MARCH}&shop=${repShopA.id}`), { token: repSellerToken });
+    check("?shop= one of mine → only that shop", r.status === 200 && r.body?.orders?.placed === 7);
+    check("...shop is that shop's id and name", r.body?.shop?._id === repShopA.id && r.body.shop.name === "Report Shop A");
+    check(
+      "...its own money: 41 from 2 orders, average 20.5",
+      JSON.stringify(r.body?.completed) === JSON.stringify({ orders: 2, itemsValue: 36, deliveryFees: 5, total: 41, averageOrder: 20.5 })
+    );
+    r = await req("GET", reportUrl(`${MARCH}&shop=${repShopB.id}`), { token: repSellerToken });
+    check("shop B: 5 orders, 4 customers, only 1 came back", r.body?.orders?.placed === 5 && JSON.stringify(r.body?.customers) === JSON.stringify({ total: 4, returning: 1 }));
+
+    // The edges of a day, one day at a time.
+    r = await req("GET", reportUrl("from=2025-02-28&to=2025-02-28"), { token: repSellerToken });
+    check("23:30 Gaza time on Feb 28 counts on Feb 28", r.body?.orders?.placed === 1 && r.body.timeline?.length === 1);
+    r = await req("GET", reportUrl("from=2025-03-11&to=2025-03-11"), { token: repSellerToken });
+    check("00:30 Gaza time on Mar 11 counts on Mar 11", r.body?.orders?.placed === 1 && r.body.timeline?.[0]?.date === "2025-03-11");
+    // Summer time: Gaza is 3 hours ahead of UTC, not 2.
+    await reportOrder(repShopA, rc1, "2025-07-15T00:30:00+03:00", anOil(), { status: "completed" });
+    r = await req("GET", reportUrl("from=2025-07-15&to=2025-07-15"), { token: repSellerToken });
+    check("summer time: 00:30 on Jul 15 counts on Jul 15", r.body?.orders?.placed === 1);
+    r = await req("GET", reportUrl("from=2025-07-14&to=2025-07-14"), { token: repSellerToken });
+    check("...and not on Jul 14 (it was 21:30 on the 14th in UTC)", r.status === 200 && r.body?.orders?.placed === 0);
+
+    // Long periods are grouped by month.
+    r = await req("GET", reportUrl("from=2025-01-01&to=2025-03-03"), { token: repSellerToken });
+    check("62 days → still by day", r.body?.period?.groupBy === "day" && r.body.timeline?.length === 62);
+    r = await req("GET", reportUrl("from=2025-01-01&to=2025-03-31"), { token: repSellerToken });
+    check("63 days or more → by month", r.body?.period?.groupBy === "month");
+    check(
+      "...one row per month, empty months included",
+      JSON.stringify(r.body?.timeline) ===
+        JSON.stringify([
+          { date: "2025-01", placed: 0, completed: 0, completedTotal: 0 },
+          { date: "2025-02", placed: 1, completed: 1, completedTotal: 7 },
+          { date: "2025-03", placed: 13, completed: 4, completedTotal: 100.3 },
+        ])
+    );
+    r = await req("GET", reportUrl("from=2024-01-01&to=2024-12-31"), { token: repSellerToken });
+    check("366 days (a leap year) → 200", r.status === 200 && r.body?.timeline?.length === 12);
+
+    // The default period: the 1st of this month → today, in Gaza.
+    const gazaToday = new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Gaza", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date());
+    r = await req("GET", "/api/seller/reports", { token: repSellerToken });
+    check(
+      "no dates → the 1st of this month to today",
+      r.status === 200 && r.body?.period?.from === gazaToday.slice(0, 8) + "01" && r.body.period.to === gazaToday && r.body.timeline?.length === Number(gazaToday.slice(8))
+    );
+    r = await req("GET", reportUrl("to=2025-03-10"), { token: repSellerToken });
+    check("only ?to= → from the 1st of that month", r.body?.period?.from === "2025-03-01" && r.body.orders?.placed === 12);
+    r = await req("GET", reportUrl(`from=${gazaToday}`), { token: repSellerToken });
+    check("only ?from= → up to today", r.status === 200 && r.body?.period?.to === gazaToday);
+    r = await req("GET", reportUrl("from=&to="), { token: repSellerToken });
+    check("empty dates count as not given", r.status === 200 && r.body?.period?.to === gazaToday);
+
+    // Bad periods → 400 invalid_period.
+    for (const [query, why] of [
+      ["from=2025-02-30&to=2025-03-10", "a date that doesn't exist"],
+      ["from=2025-3-1&to=2025-03-10", "not written YYYY-MM-DD"],
+      ["from=yesterday", "not a date at all"],
+      ["from=2025-03-10&to=2025-03-01", "from after to"],
+      ["from=2024-01-01&to=2025-01-01", "367 days"],
+      ["from=2025-01-01", "only from, more than 366 days ago"],
+      ["from=2025-03-01&from=2025-03-02", "two from= values"],
+    ]) {
+      r = await req("GET", reportUrl(query), { token: repSellerToken });
+      check(`${why} → 400 invalid_period`, r.status === 400 && r.body?.code === "invalid_period" && typeof r.body.error === "string");
+    }
+
+    r = await req("GET", reportUrl(MARCH), { token: tokenFor(repNoShops) });
+    check(
+      "a seller with no shops → an empty report, not an error",
+      r.status === 200 && r.body?.orders?.placed === 0 && r.body.completed?.averageOrder === 0 && r.body.products?.length === 0 &&
+        r.body.deliveryAreas?.length === 0 && JSON.stringify(r.body.customers) === JSON.stringify({ total: 0, returning: 0 }) && r.body.timeline?.length === 10
+    );
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

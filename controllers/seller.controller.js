@@ -1,5 +1,5 @@
-// The seller dashboard: "my shops", "these prices are still right" and the
-// number cards. ("My items", GET /api/seller/listings, is shared with the admin
+// The seller dashboard: "my shops", "these prices are still right", the
+// number cards and the report. ("My items", GET /api/seller/listings, is shared with the admin
 // dashboard, so it lives in listing.controller.js as listDashboardListings.)
 //
 // Every route here is seller-only. The check happens ONCE, at the top of
@@ -20,6 +20,7 @@ const { shopFilter } = require("../utils/sellerQueries");
 const { productSearchPage } = require("../utils/searchQueries");
 const { sharedProductIds } = require("../utils/productRules");
 const { getOrderStats, getListingStats } = require("../utils/statsQueries");
+const { parsePeriod, buildOrderReport } = require("../utils/reportQueries");
 
 // The whitelist for "these prices are still right". Exactly ONE of the two
 // keys is allowed (checked in the controller):
@@ -135,6 +136,33 @@ async function getMyStats(req, res, next) {
   // Cards only for now. If a daily chart is agreed with the frontend later, it
   // becomes one NEW key here, and nothing that already exists changes.
   res.json({ ...orderStats, listings });
+}
+
+// GET /api/seller/reports?from=YYYY-MM-DD&to=YYYY-MM-DD&shop=<id>
+// The seller's report for a period they pick: all my shops, or one of them
+// (?shop=, the same shopFilter as the stats, so someone else's shop → 403).
+// The numbers come from utils/reportQueries.js; the frontend draws the page
+// and makes the PDF from it.
+//
+// Two extra parts on top of the shared ones: where the deliveries went, and
+// how many customers ordered (numbers only, never names).
+async function getMyReport(req, res, next) {
+  const { problem, filter } = await shopFilter(req.user, req.query.shop);
+  if (problem) {
+    return next(problem);
+  }
+  const parsed = parsePeriod(req.query);
+  if (parsed.problem) {
+    return next(parsed.problem);
+  }
+
+  const [shop, report] = await Promise.all([
+    // shopFilter already checked this shop is mine, so it exists.
+    req.query.shop ? Shop.findById(req.query.shop).select("name") : null,
+    buildOrderReport(filter, parsed, ["deliveryAreas", "customers"]),
+  ]);
+
+  res.json({ period: parsed.period, shop, generatedAt: new Date(), ...report });
 }
 
 // GET /api/seller/products
@@ -255,4 +283,11 @@ async function searchCatalog(req, res, next) {
   });
 }
 
-module.exports = { listMyShops, confirmPrices, getMyStats, listMyProducts, searchCatalog };
+module.exports = {
+  listMyShops,
+  confirmPrices,
+  getMyStats,
+  getMyReport,
+  listMyProducts,
+  searchCatalog,
+};

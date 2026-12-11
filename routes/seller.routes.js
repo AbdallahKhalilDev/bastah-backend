@@ -6,6 +6,7 @@ const {
   listMyShops,
   confirmPrices,
   getMyStats,
+  getMyReport,
   listMyProducts,
   searchCatalog,
 } = require("../controllers/seller.controller");
@@ -31,6 +32,7 @@ router.get("/shops", asyncHandler(listMyShops)); // all my shops, closed ones to
 router.get("/listings", asyncHandler(listDashboardListings)); // my items, paginated; ?staleDays= for old prices
 router.post("/listings/confirm", asyncHandler(confirmPrices)); // "these prices are still right"
 router.get("/stats", asyncHandler(getMyStats)); // the number cards; ?shop= for one shop
+router.get("/reports", asyncHandler(getMyReport)); // a report for ?from=&to= (Gaza days); ?shop= for one shop
 router.get("/products", asyncHandler(listMyProducts)); // products I added, each with canEdit
 router.get("/products/search", asyncHandler(searchCatalog)); // the catalog, for "add an item"; ?shop= required
 
