@@ -6275,6 +6275,148 @@ async function main() {
     // itself before it ever reached the server, so it wouldn't test anything.
     img = await fetch(base + "/images/%2e%2e/app.js");
     check("can't escape the images folder with ../ → not 200", img.status !== 200);
+
+    // ============ Delivery areas when creating a shop (slice 20.1) ============
+    // A new shop may come WITH its delivery areas, so a seller sets them up at
+    // sign-up instead of forgetting them later. The rules are exactly those of
+    // PATCH /api/shops/:shopId/delivery-zones (one shared check now). Leaving
+    // them out is still fine: that shop is simply pickup-only.
+    console.log("\nDelivery areas when creating a shop (slice 20.1)");
+
+    const zonesSignup = (email, deliveryZones) =>
+      req("POST", "/api/auth/seller/register", {
+        body: {
+          name: "Zones Seller",
+          email,
+          password: "secret123",
+          phone: "0599111222",
+          shop: { name: "Zones Market", category: category._id.toString(), deliveryZones },
+        },
+      });
+    const zoneFee = (shop, areaName) => shop?.deliveryZones?.find((z) => z.area?.name === areaName)?.fee;
+
+    r = await zonesSignup("zones.seller@test.com", [
+      { area: rimal.id, fee: 5 },
+      { area: nuseirat.id, fee: 0 },
+    ]);
+    const zonesShop = r.body?.shop;
+    const zonesSellerToken = r.body?.token;
+    check("seller sign-up with 2 delivery areas → 201", r.status === 201 && zonesShop?.deliveryZones?.length === 2);
+    check("...the reply shows each area's name with its fee", zoneFee(zonesShop, "Rimal") === 5);
+    check("...free delivery stays 0, not missing", zoneFee(zonesShop, "Nuseirat") === 0);
+    check("...only the zones are filled in: category stays a plain id", zonesShop?.category === category._id.toString());
+    let zonesStored = await Shop.findById(zonesShop?._id);
+    check("...and the areas are saved", zonesStored?.deliveryZones?.length === 2);
+
+    r = await req("GET", `/api/shops?deliversTo=${rimal.id}`);
+    check("...so customers in Rimal see the new shop at once", r.body?.shops?.some((s) => s._id === zonesShop?._id));
+
+    r = await zonesSignup("zones.none@test.com", undefined);
+    check("no delivery areas → 201, a pickup-only shop", r.status === 201 && r.body?.shop?.deliveryZones?.length === 0);
+    r = await zonesSignup("zones.empty@test.com", []);
+    check("an empty list → 201, also pickup-only", r.status === 201 && r.body?.shop?.deliveryZones?.length === 0);
+
+    // Every rule of the delivery-zones endpoint applies, and when one fails
+    // NOTHING is saved: no account, so the same email can try again.
+    const badZoneCases = [
+      ["an invalid area id", [{ area: "abc", fee: 5 }], "Invalid area id"],
+      ["an unknown area", [{ area: FAKE_ID, fee: 5 }], "Area not found"],
+      ["the same area twice", [{ area: rimal.id, fee: 5 }, { area: rimal.id, fee: 9 }], "Duplicate delivery zone"],
+      [
+        "the same area twice, once in capital letters",
+        [{ area: rimal.id, fee: 5 }, { area: rimal.id.toUpperCase(), fee: 9 }],
+        "Duplicate delivery zone",
+      ],
+      ["an area an admin hid", [{ area: retiredArea.id, fee: 5 }], "Retired Area is no longer a delivery area"],
+      ["a negative fee", [{ area: rimal.id, fee: -1 }], "Fee cannot be negative"],
+      ["61 areas", Array.from({ length: 61 }, () => ({ area: rimal.id, fee: 1 })), "Too many delivery zones"],
+    ];
+    for (const [what, zones, message] of badZoneCases) {
+      r = await zonesSignup("zones.bad@test.com", zones);
+      check(`sign-up with ${what} → 400 "${message}"`, r.status === 400 && r.body?.error === message);
+    }
+    check("...and none of those created an account", !(await User.exists({ email: "zones.bad@test.com" })));
+
+    // A seller adding another shop from the dashboard.
+    r = await req("POST", "/api/shops", {
+      token: zonesSellerToken,
+      body: { name: "Zones Second", phone: "12", deliveryZones: [{ area: khanYounis.id, fee: 7 }] },
+    });
+    check("POST /api/shops with a delivery area → 201, with its name", r.status === 201 && zoneFee(r.body?.shop, "Khan Younis") === 7);
+    r = await req("POST", "/api/shops", {
+      token: zonesSellerToken,
+      body: { name: "Zones Bad", phone: "12", deliveryZones: [{ area: retiredArea.id, fee: 1 }] },
+    });
+    check(
+      "...an area an admin hid → 400, and no shop is made",
+      r.status === 400 && r.body?.error === "Retired Area is no longer a delivery area" && !(await Shop.exists({ name: "Zones Bad" }))
+    );
+
+    // An admin adding a shop for a seller.
+    const zonesSellerId = zonesShop?.owner;
+    r = await req("POST", `/api/admin/users/${zonesSellerId}/shops`, {
+      token: adminToken,
+      body: { name: "Zones Admin Made", phone: "13", deliveryZones: [{ area: nuseirat.id, fee: 4 }] },
+    });
+    check("an admin adds a shop for a seller with a delivery area → 201", r.status === 201 && zoneFee(r.body?.shop, "Nuseirat") === 4);
+    r = await req("POST", `/api/admin/users/${zonesSellerId}/shops`, {
+      token: adminToken,
+      body: { name: "Zones Admin Bad", phone: "13", deliveryZones: [{ area: FAKE_ID, fee: 4 }] },
+    });
+    check("...an unknown area → 400, no shop", r.status === 400 && r.body?.error === "Area not found" && !(await Shop.exists({ name: "Zones Admin Bad" })));
+
+    // An admin creating a seller account (which always comes with a shop).
+    r = await req("POST", "/api/admin/users", {
+      token: adminToken,
+      body: {
+        name: "Zones By Admin",
+        email: "zones.byadmin@test.com",
+        password: "secret123",
+        phone: "0599111333",
+        role: "seller",
+        shop: { name: "Zones Admin Shop", deliveryZones: [{ area: rimal.id, fee: 2 }] },
+      },
+    });
+    check("an admin creates a seller + shop with a delivery area → 201", r.status === 201 && zoneFee(r.body?.shop, "Rimal") === 2);
+    r = await req("POST", "/api/admin/users", {
+      token: adminToken,
+      body: {
+        name: "Zones By Admin",
+        email: "zones.byadmin2@test.com",
+        password: "secret123",
+        phone: "0599111444",
+        role: "seller",
+        shop: { name: "Zones Admin Shop 2", deliveryZones: [{ area: "abc", fee: 2 }] },
+      },
+    });
+    check(
+      "...a bad area → 400, and no account is made",
+      r.status === 400 && r.body?.error === "Invalid area id" && !(await User.exists({ email: "zones.byadmin2@test.com" }))
+    );
+
+    // Editing a shop's details must NOT be a back door around the checks above:
+    // delivery areas change only through their own endpoint.
+    r = await req("PATCH", `/api/shops/${zonesShop?._id}`, {
+      token: zonesSellerToken,
+      body: { description: "Still delivering", deliveryZones: [{ area: retiredArea.id, fee: 1 }] },
+    });
+    zonesStored = await Shop.findById(zonesShop?._id);
+    check(
+      "PATCH /api/shops/:id ignores deliveryZones (the other changes still save)",
+      r.status === 200 && zonesStored?.deliveryZones?.length === 2 && zonesStored.description === "Still delivering"
+    );
+
+    // ...and the seller can change their mind later, in shop settings.
+    r = await req("PATCH", `/api/shops/${zonesShop?._id}/delivery-zones`, {
+      token: zonesSellerToken,
+      body: { zones: [{ area: khanYounis.id, fee: 3 }] },
+    });
+    check("later, in shop settings: switch to another area → 200", r.status === 200 && zoneFee(r.body?.shop, "Khan Younis") === 3 && r.body.shop.deliveryZones.length === 1);
+    r = await req("PATCH", `/api/shops/${zonesShop?._id}/delivery-zones`, {
+      token: zonesSellerToken,
+      body: { zones: [] },
+    });
+    check("...or stop delivering (pickup only) → 200", r.status === 200 && r.body?.shop?.deliveryZones?.length === 0);
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

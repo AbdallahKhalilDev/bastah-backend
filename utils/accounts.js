@@ -13,7 +13,7 @@ const jwt = require("jsonwebtoken");
 const { z } = require("zod");
 const User = require("../models/User");
 const Shop = require("../models/Shop");
-const { checkCategory } = require("./shopRules");
+const { checkCategory, checkDeliveryZones, ZONE_POPULATE } = require("./shopRules");
 
 // The three kinds of account (must match the enum in models/User.js).
 const ROLES = ["customer", "seller", "admin"];
@@ -136,7 +136,10 @@ function suspendedError(user) {
 // same approach as checkout: check EVERYTHING first, and only start saving once
 // nothing can be wrong with the input.
 async function createAccount({ name, email, phone, password, role, shop: shopData }) {
-  // 1. A seller must come with a shop, and its category (if any) must be real.
+  // 1. A seller must come with a shop. Its category (if any) must be real, and
+  //    so must the areas it delivers to (if any: none = pickup only). Checked
+  //    HERE, before anything is saved, so a bad area can never leave behind an
+  //    account whose shop was refused.
   if (role === "seller") {
     if (!shopData) {
       return { problem: { status: 400, message: "Shop details are required" } };
@@ -144,6 +147,10 @@ async function createAccount({ name, email, phone, password, role, shop: shopDat
     const categoryProblem = await checkCategory(shopData.category);
     if (categoryProblem) {
       return { problem: { status: 400, message: categoryProblem } };
+    }
+    const zonesProblem = await checkDeliveryZones(shopData.deliveryZones);
+    if (zonesProblem) {
+      return { problem: { status: 400, message: zonesProblem } };
     }
   }
 
@@ -177,17 +184,23 @@ async function createAccount({ name, email, phone, password, role, shop: shopDat
   //    to the error handler. Without this, the email would be taken by a
   //    seller with no shop, and the person couldn't even try again. This
   //    "undo step 4 by hand" is our stand-in for a transaction.
+  let shop;
   try {
-    const shop = await Shop.create({
+    shop = await Shop.create({
       ...shopData,
       phone: shopData.phone ?? phone,
       owner: user._id,
     });
-    return { user, shop };
   } catch (err) {
     await User.deleteOne({ _id: user._id });
     throw err;
   }
+
+  // 6. Both are saved. Fill in each delivery area's name for the reply, like
+  //    the other shop replies. This stays OUTSIDE the try above on purpose: if
+  //    it failed, deleting the user would leave a shop with no owner.
+  await shop.populate(ZONE_POPULATE);
+  return { user, shop };
 }
 
 module.exports = {

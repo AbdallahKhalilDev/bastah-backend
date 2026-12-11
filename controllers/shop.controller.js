@@ -1,7 +1,6 @@
 const mongoose = require("mongoose");
 const { z } = require("zod");
 const Shop = require("../models/Shop");
-const Area = require("../models/Area");
 const homeQueries = require("../utils/homeQueries");
 
 // --- Input validation ---------------------------------------------------
@@ -12,31 +11,18 @@ const homeQueries = require("../utils/homeQueries");
 // so they can never reach the database. `owner` comes from the login token.
 const {
   updateShopSchema,
+  deliveryZonesSchema,
   checkCategory,
+  checkDeliveryZones,
   createShopFor,
   ZONE_POPULATE,
 } = require("../utils/shopRules");
 
-// The whitelist for SETTING a shop's delivery zones. This is the first
-// zod-validated ARRAY in the codebase, so a couple of notes:
-//
-//  - `.max(60)` caps it. A MongoDB document can hold 16MB, but "it fits" is not
-//    a design — nobody legitimately delivers to sixty areas, and without a cap a
-//    client could post ten thousand zones into one document.
-//  - zod reports only the FIRST problem (our house convention everywhere), so a
-//    bad zone at index 4 produces a message with no index in it. That's
-//    acceptable and consistent; the client is sending a list it built itself.
-//  - `fee` is required per zone rather than defaulting, so a seller has to say
-//    what they charge. 0 is a perfectly good answer meaning "free delivery".
+// The body for SETTING a shop's delivery zones: { zones: [{ area, fee }] }.
+// The rules for the list itself (max 60, fee 0 or more) are shared with the
+// endpoints that create a shop, in utils/shopRules.js.
 const setZonesSchema = z.object({
-  zones: z
-    .array(
-      z.object({
-        area: z.string().min(1, "Area is required"),
-        fee: z.number().min(0, "Fee cannot be negative"),
-      })
-    )
-    .max(60, "Too many delivery zones"),
+  zones: deliveryZonesSchema,
 });
 
 // GET /api/shops
@@ -142,7 +128,8 @@ async function createShop(req, res, next) {
   }
 
   // 201 (Created). owner/category appear here as raw ids; the read endpoints
-  // are where we .populate() them into full documents.
+  // are where we .populate() them into full documents. Only the delivery
+  // areas come with their names (createShopFor fills them in).
   res.status(201).json({ shop });
 }
 
@@ -271,45 +258,16 @@ async function updateDeliveryZones(req, res, next) {
   }
   const data = result.data;
 
-  // 5. Check every area id is real, and that no area appears twice.
-  //
-  //    All of these are 400, not 404: the ids arrived in the BODY, so a bad one
-  //    is the caller's mistake — the same rule createShop follows for a
-  //    body-supplied category id. (An id in the URL PATH matching nothing is the
-  //    404 case, which is step 2 above.)
-  //
-  //    The duplicate check is a per-document rule, which is why it lives here
-  //    and not in a unique index: two different SHOPS may both deliver to Rimal,
-  //    but one shop must not list Rimal twice with two different fees.
-  const seen = new Set();
-  for (const zone of data.zones) {
-    if (!mongoose.Types.ObjectId.isValid(zone.area)) {
-      return next({ status: 400, message: "Invalid area id" });
-    }
-    if (seen.has(zone.area)) {
-      return next({ status: 400, message: "Duplicate delivery zone" });
-    }
-    seen.add(zone.area);
-  }
-
-  //    Then load ALL the areas in ONE query ($in = "any of these ids"), instead
-  //    of one query per zone (up to 60), and look each one up in a Map.
-  const areas = await Area.find({ _id: { $in: [...seen] } });
-  const areaById = new Map(areas.map((a) => [a._id.toString(), a]));
-
-  //    An area an admin has HIDDEN can't be ADDED to a shop's zones. A zone the
-  //    shop ALREADY has may stay (the whole list is sent back on every save, so
-  //    refusing it would block every other change); customers just can't use it
-  //    at checkout.
+  // 5. Check the areas: every id real, no area twice, and no area an admin has
+  //    hidden, unless the shop ALREADY delivers there (it may keep that one).
+  //    The checks are shared with the endpoints that create a shop
+  //    (checkDeliveryZones in utils/shopRules.js). Every problem is a 400, not
+  //    a 404: the ids arrived in the BODY, so a bad one is the caller's mistake.
+  //    (An id in the URL PATH matching nothing is the 404 case, step 2 above.)
   const currentAreaIds = new Set(shop.deliveryZones.map((z) => z.area.toString()));
-  for (const zone of data.zones) {
-    const area = areaById.get(zone.area);
-    if (!area) {
-      return next({ status: 400, message: "Area not found" });
-    }
-    if (area.isActive === false && !currentAreaIds.has(zone.area)) {
-      return next({ status: 400, message: `${area.name} is no longer a delivery area` });
-    }
+  const zonesProblem = await checkDeliveryZones(data.zones, currentAreaIds);
+  if (zonesProblem) {
+    return next({ status: 400, message: zonesProblem });
   }
 
   // 6. Replace the list outright and save.
