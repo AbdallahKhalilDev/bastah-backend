@@ -5,7 +5,8 @@
 //   1. a duplicate in a unique index      → 409
 //   2. Mongoose CastError (bad id)        → 400
 //   3. Mongoose ValidationError           → 400
-//   4. one of OUR errors (has a status)   → that status, our message, maybe a code
+//   4. one of OUR errors (has a status)   → that status, our message, maybe a
+//                                           code and details
 //   5. anything else (a real crash)       → 500 with a generic message
 // Whatever the kind, the FULL error is printed to the server log first, so the
 // details are never lost. They are only kept away from the user.
@@ -75,6 +76,14 @@ function errorHandler(err, req, res, next) {
   // so this check filters them out.
   if (err.status && typeof err.code === "string") {
     body.code = err.code;
+  }
+
+  // Optional `details`: a small object with what the app needs to offer the
+  // next step, e.g. { listing: "<id>" } on "already listed", so it can open
+  // "edit price" straight away. The same rule as `code`: only errors WE made
+  // (they have a status) may carry it, and never a 5xx (returned above).
+  if (err.status && err.details && typeof err.details === "object") {
+    body.details = err.details;
   }
 
   res.status(status).json(body);

@@ -108,10 +108,14 @@ async function createListing(req, res, next) {
     res.status(201).json({ listing });
   } catch (err) {
     if (err.code === 11000) {
+      // Tell the app WHICH listing already exists, so it can open "edit price"
+      // instead of just showing an error (Step 20.2).
+      const existing = await Listing.findOne({ shop: req.params.shopId, product: data.product }).select("_id");
       return next({
         status: 409,
-        message:
-          "This shop already lists this product — update it instead",
+        code: "already_listed",
+        message: "This shop already lists this product — update it instead",
+        details: { listing: existing ? existing._id : null },
       });
     }
     return next(err);

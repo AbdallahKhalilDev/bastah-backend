@@ -6417,6 +6417,107 @@ async function main() {
       body: { zones: [] },
     });
     check("...or stop delivering (pickup only) → 200", r.status === 200 && r.body?.shop?.deliveryZones?.length === 0);
+
+    // ============ Add an existing product (slice 20.2) ============
+    // The seller's "add item" page searches the catalog FIRST, so they add the
+    // product that's already there instead of creating a second "Zaatar Mix".
+    // Each result says whether THIS shop already sells it, and how many open
+    // shops do.
+    console.log("\nGET /api/seller/products/search (add an existing product, slice 20.2)");
+
+    const addSeller = await User.create({ name: "Add Seller", email: "add.seller@test.com", passwordHash: "x", role: "seller" });
+    const addToken = tokenFor(addSeller);
+    const addShopX = await Shop.create({ owner: addSeller._id, name: "Add Shop X", phone: "60" });
+    const addShopY = await Shop.create({ owner: addSeller._id, name: "Add Shop Y", phone: "61" });
+    const rivalSeller = await User.create({ name: "Rival", email: "rival@test.com", passwordHash: "x", role: "seller" });
+    const rivalOpen = await Shop.create({ owner: rivalSeller._id, name: "Rival Open", phone: "62" });
+    const rivalClosed = await Shop.create({ owner: rivalSeller._id, name: "Rival Closed", phone: "63", isActive: false });
+
+    const zaatarMix = await Product.create({ name: "Zaatar Mix 250g", nameAr: "زعتر مخلوط", category: category._id });
+    const zaatarBread = await Product.create({ name: "Zaatar Bread", nameAr: "خبز بالزعتر", category: category._id });
+    await Product.create({ name: "Zaatar Secret", nameAr: "زعتر سري", category: category._id, isActive: false });
+    const zaatarOil = await Product.create({ name: "Zaatar Oil", nameAr: "زيت زعتر", category: category._id });
+
+    const mixInX = await Listing.create({ shop: addShopX._id, product: zaatarMix._id, price: 5 });
+    await Listing.create({ shop: rivalOpen._id, product: zaatarMix._id, price: 6 });
+    await Listing.create({ shop: rivalOpen._id, product: zaatarBread._id, price: 3 });
+    await Listing.create({ shop: rivalClosed._id, product: zaatarBread._id, price: 4 });
+
+    const catalogUrl = (params) => `/api/seller/products/search?${new URLSearchParams(params)}`;
+    const inResults = (res, name) => res.body?.products?.find((p) => p.name === name);
+
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar" }));
+    check("no token → 401", r.status === 401);
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar" }), { token: customerToken });
+    check("a customer → 403", r.status === 403);
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar" }), { token: adminToken });
+    check("an admin → 403 (the seller dashboard is for sellers)", r.status === 403);
+
+    r = await req("GET", catalogUrl({ q: "zaatar" }), { token: addToken });
+    check("no shop chosen → 400", r.status === 400 && r.body?.error === "A shop is required");
+    r = await req("GET", catalogUrl({ shop: "abc", q: "zaatar" }), { token: addToken });
+    check("an invalid shop id → 400", r.status === 400 && r.body?.error === "Invalid shop id");
+    r = await req("GET", catalogUrl({ shop: rivalOpen.id, q: "zaatar" }), { token: addToken });
+    check("someone else's shop → 403", r.status === 403);
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar", category: "abc" }), { token: addToken });
+    check("an invalid category → 400", r.status === 400 && r.body?.error === "Invalid category id");
+
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar" }), { token: addToken });
+    check("search → 200, the usual paged shape", r.status === 200 && r.body?.page === 1 && typeof r.body?.limit === "number");
+    check("finds the 3 visible zaatar products", r.body?.total === 3 && r.body?.products?.length === 3);
+    check("...never the one an admin hid", !inResults(r, "Zaatar Secret"));
+    let mixHit = inResults(r, "Zaatar Mix 250g");
+    let breadHit = inResults(r, "Zaatar Bread");
+    const oilHit = inResults(r, "Zaatar Oil");
+    check("a product this shop sells: alreadyListed + its listing id", mixHit?.alreadyListed === true && mixHit?.listing === mixInX.id);
+    check("...sold in 2 open shops (mine + the rival's)", mixHit?.shopCount === 2);
+    check("a product only others sell: not listed, listing null", breadHit?.alreadyListed === false && breadHit?.listing === null);
+    check("...a CLOSED shop doesn't count in shopCount", breadHit?.shopCount === 1);
+    check("a product nobody sells yet: shopCount 0", oilHit?.shopCount === 0 && oilHit?.alreadyListed === false);
+    check("results still carry the category name, like every product read", mixHit?.category?.name === "Grocery");
+
+    r = await req("GET", catalogUrl({ shop: addShopY.id, q: "zaatar" }), { token: addToken });
+    check("for my OTHER shop, the same product is not listed yet", inResults(r, "Zaatar Mix 250g")?.alreadyListed === false);
+
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "زعتر" }), { token: addToken });
+    check("searching in Arabic finds them too", r.body?.total === 3);
+
+    r = await req("GET", catalogUrl({ shop: addShopX.id }), { token: addToken });
+    check(
+      "no search words → the whole visible catalog, newest first",
+      r.status === 200 &&
+        r.body?.total === (await Product.countDocuments({ isActive: { $ne: false } })) &&
+        r.body.products?.[0]?.name === "Zaatar Oil"
+    );
+
+    // Picking a result adds it with the endpoint that already exists.
+    r = await req("POST", `/api/shops/${addShopX.id}/listings`, {
+      token: addToken,
+      body: { product: zaatarBread.id, price: 3.5 },
+    });
+    check("adding a found product to my shop → 201", r.status === 201);
+    r = await req("GET", catalogUrl({ shop: addShopX.id, q: "zaatar bread" }), { token: addToken });
+    breadHit = inResults(r, "Zaatar Bread");
+    check("...now it shows as already listed, sold in 2 open shops", breadHit?.alreadyListed === true && breadHit?.shopCount === 2);
+
+    // Adding a product the shop already sells: the 409 now says so with a
+    // code, and carries the existing listing's id so the app can open
+    // "edit price" instead.
+    r = await req("POST", `/api/shops/${addShopX.id}/listings`, {
+      token: addToken,
+      body: { product: zaatarMix.id, price: 9 },
+    });
+    check("adding it twice → 409 already_listed", r.status === 409 && r.body?.code === "already_listed");
+    check("...with the existing listing's id in details", r.body?.details?.listing === mixInX.id);
+
+    // The error handler passes `details` on only for errors WE created.
+    console.log("\nError handler: the optional `details`");
+    fr = fakeRes();
+    errorHandler({ status: 409, message: "Taken", code: "already_listed", details: { listing: "x1" } }, {}, fr, () => {});
+    check("our own error with details → sent next to error and code", fr.statusCode === 409 && fr.body.details?.listing === "x1");
+    fr = fakeRes();
+    errorHandler({ status: 500, message: "boom", details: { secret: "x" } }, {}, fr, () => {});
+    check("a 5xx never sends its details", fr.statusCode === 500 && !("details" in fr.body));
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

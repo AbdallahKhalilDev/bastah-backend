@@ -7,6 +7,7 @@ const {
   confirmPrices,
   getMyStats,
   listMyProducts,
+  searchCatalog,
 } = require("../controllers/seller.controller");
 // The item list is shared with the admin dashboard (GET /api/admin/listings).
 const { listDashboardListings } = require("../controllers/listing.controller");
@@ -31,6 +32,7 @@ router.get("/listings", asyncHandler(listDashboardListings)); // my items, pagin
 router.post("/listings/confirm", asyncHandler(confirmPrices)); // "these prices are still right"
 router.get("/stats", asyncHandler(getMyStats)); // the number cards; ?shop= for one shop
 router.get("/products", asyncHandler(listMyProducts)); // products I added, each with canEdit
+router.get("/products/search", asyncHandler(searchCatalog)); // the catalog, for "add an item"; ?shop= required
 
 // Offers (slice 15.4). The same three functions as /api/admin/offers.
 router.get("/offers", asyncHandler(listDashboardOffers)); // my shops' offers; ?shop=

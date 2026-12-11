@@ -24,6 +24,7 @@
 // names in Arabic. It also ranks the results: best match first (rankedPage),
 // and splits what was typed into words, matched in any order (combineWords).
 
+const mongoose = require("mongoose");
 const Product = require("../models/Product");
 const Shop = require("../models/Shop");
 const Category = require("../models/Category");
@@ -166,6 +167,70 @@ async function productTextSearch(q) {
   const phrase = searchPattern(q);
   const phraseBonus = points(3, { $or: [fieldMatches("$name", phrase), fieldMatches("$nameAr", phrase)] });
   return combineWords(perWord, phraseBonus);
+}
+
+// ONE page of a product search, the way GET /api/products/search answers it.
+// That endpoint AND the seller's "add an existing product" search
+// (GET /api/seller/products/search, Step 20.2) both call this, so a seller
+// sees exactly the products, and the order, that a customer would.
+//
+// `query` is the request's query string; every part is OPTIONAL:
+//   q        → the search words (productTextSearch decides what matches)
+//   category → only this category. A real id the caller supplied, so a
+//              malformed one is their mistake → { problem } (a 400)
+//   sort     → a small whitelist, and an unexpected value never errors:
+//                "name"   → A→Z
+//                "newest" → newest first
+//                anything else ("relevance", nothing, an unknown value) →
+//                BEST MATCH when there are search words (ties: newest first),
+//                newest first when there aren't (nothing to rank by)
+// Every order ends with `_id` as the tie-breaker, so pages never repeat or
+// skip a product that shares a name or a creation time.
+//
+// Returns { problem } or { products, total }, like shopFilter. Hidden products
+// (an admin switched them off) are never included.
+async function productSearchPage(query, { skip, limit }) {
+  // The filter is built up piece by piece: it starts as "every product that
+  // isn't hidden", and each param adds another condition.
+  const filter = { ...VISIBLE_PRODUCT };
+
+  const text = await productTextSearch(query.q);
+  if (text) {
+    Object.assign(filter, text.filter);
+  }
+
+  if (query.category) {
+    if (!mongoose.Types.ObjectId.isValid(query.category)) {
+      return { problem: { status: 400, message: "Invalid category id" } };
+    }
+    // Stored as a REAL ObjectId, not the text from the URL. The best-match
+    // sort runs as an aggregation, and aggregations (unlike find) don't
+    // convert text to ids: the text would quietly match nothing.
+    filter.category = new mongoose.Types.ObjectId(query.category);
+  }
+
+  const NEWEST = { createdAt: -1, _id: -1 };
+  const withCategory = (q) => q.populate("category", "name nameAr");
+  const byFind = (sort) => withCategory(Product.find(filter).sort(sort).skip(skip).limit(limit));
+
+  let productsQuery;
+  if (query.sort === "name") {
+    productsQuery = byFind({ name: 1, _id: 1 });
+  } else if (query.sort === "newest" || !text) {
+    productsQuery = byFind(NEWEST);
+  } else {
+    productsQuery = rankedPage(Product, {
+      filter,
+      score: text.score,
+      thenSort: NEWEST,
+      skip,
+      limit,
+      load: withCategory,
+    });
+  }
+
+  const [products, total] = await Promise.all([productsQuery, Product.countDocuments(filter)]);
+  return { products, total };
 }
 
 // Products: matched and scored by productTextSearch above, best match first.
@@ -337,6 +402,7 @@ async function searchCategories({ q, limit, skip = 0 }) {
 module.exports = {
   DROPDOWN_LIMIT,
   productTextSearch,
+  productSearchPage,
   rankedPage,
   searchProducts,
   searchShops,

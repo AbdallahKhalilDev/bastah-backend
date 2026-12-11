@@ -17,6 +17,7 @@ const Product = require("../models/Product");
 const parsePagination = require("../utils/pagination");
 const { ZONE_POPULATE } = require("../utils/shopRules");
 const { shopFilter } = require("../utils/sellerQueries");
+const { productSearchPage } = require("../utils/searchQueries");
 const { sharedProductIds } = require("../utils/productRules");
 const { getOrderStats, getListingStats } = require("../utils/statsQueries");
 
@@ -181,4 +182,77 @@ async function listMyProducts(req, res) {
   });
 }
 
-module.exports = { listMyShops, confirmPrices, getMyStats, listMyProducts };
+// GET /api/seller/products/search?shop=<one of my shops>&q=&category=&sort=&page=&limit=
+// The "add an item" page searches the catalog FIRST (Step 20.2). Without it, a
+// seller who couldn't see that "Zaatar Mix 250g" already exists would create a
+// second one, and then the price comparison would split in two: each copy would
+// only show its own shops' prices.
+//
+// The search itself is exactly the customer's (productSearchPage: same matches,
+// same order, same paging). Each product then gets three extra fields:
+//   alreadyListed → does THIS shop already sell it?  (show "edit price", not "add")
+//   listing       → that listing's id, or null      (where "edit price" goes)
+//   shopCount     → how many OPEN shops sell it      ("sold in 3 shops")
+// Picking a product then uses the endpoint that already exists:
+// POST /api/shops/:shopId/listings with { product, price }.
+//
+// `shop` is REQUIRED: "already listed" only means something for one shop, and
+// the add-item page always belongs to one. shopFilter does the checks: a
+// malformed id → 400, a shop that isn't mine → 403.
+async function searchCatalog(req, res, next) {
+  if (!req.query.shop) {
+    return next({ status: 400, message: "A shop is required" });
+  }
+  const { problem, filter: myShop } = await shopFilter(req.user, req.query.shop);
+  if (problem) {
+    return next(problem);
+  }
+
+  const { page, limit, skip } = parsePagination(req.query);
+  const result = await productSearchPage(req.query, { skip, limit });
+  if (result.problem) {
+    return next(result.problem);
+  }
+  const productIds = result.products.map((p) => p._id);
+
+  // Two questions about THIS page of products only (never the whole catalog),
+  // asked at the same time:
+  //  1. Which of them does my shop already sell? (and with which listing)
+  //  2. How many OPEN shops sell each one? Closed shops don't count: customers
+  //     can't see them. Shop.distinct gives the ids of every open shop, the
+  //     same approach as the public offers list.
+  //
+  //     NEW CONCEPT: $group with $sum: 1 counts. For every listing that
+  //     matches, it adds 1 to its product's row, so each row ends up as
+  //     { _id: <product id>, count: <how many open shops> }. A product nobody
+  //     sells gets no row at all, so it reads as 0 below.
+  const [myListings, openShopIds] = await Promise.all([
+    Listing.find({ ...myShop, product: { $in: productIds } }).select("product"),
+    Shop.distinct("_id", { isActive: true }),
+  ]);
+  const counts = await Listing.aggregate([
+    { $match: { product: { $in: productIds }, shop: { $in: openShopIds } } },
+    { $group: { _id: "$product", count: { $sum: 1 } } },
+  ]);
+
+  const listingByProduct = new Map(myListings.map((l) => [l.product.toString(), l._id]));
+  const countByProduct = new Map(counts.map((c) => [c._id.toString(), c.count]));
+
+  res.json({
+    products: result.products.map((p) => {
+      const id = p._id.toString();
+      const listing = listingByProduct.get(id) || null;
+      return {
+        ...p.toObject(),
+        alreadyListed: listing !== null,
+        listing,
+        shopCount: countByProduct.get(id) || 0,
+      };
+    }),
+    page,
+    limit,
+    total: result.total,
+  });
+}
+
+module.exports = { listMyShops, confirmPrices, getMyStats, listMyProducts, searchCatalog };

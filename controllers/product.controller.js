@@ -3,7 +3,7 @@ const { z } = require("zod");
 const Product = require("../models/Product");
 const parsePagination = require("../utils/pagination");
 const homeQueries = require("../utils/homeQueries");
-const { productTextSearch, rankedPage } = require("../utils/searchQueries");
+const { productSearchPage } = require("../utils/searchQueries");
 const { checkCategory } = require("../utils/shopRules");
 
 // --- Input validation ---------------------------------------------------
@@ -123,66 +123,19 @@ async function getProduct(req, res, next) {
 async function searchProducts(req, res, next) {
   const { page, limit, skip } = parsePagination(req.query);
 
-  // We build up a MongoDB "filter" object piece by piece. It starts as "every
-  // product that isn't hidden"; each param we're given adds another condition.
-  const filter = { ...VISIBLE_PRODUCT };
-
-  // q — case-insensitive PARTIAL text match: "sug" matches "Sugar", and
-  // "اطفال" matches "أطفال". WHICH fields match (name, Arabic name,
-  // description, category name) and how well is decided by productTextSearch,
-  // the same function the global search uses, so the two searches always
-  // agree. Approach note: a regex is the simple way to match a substring as the
-  // user types; a MongoDB text index would scale better on a huge catalog but
-  // only matches whole words, so regex fits this MVP.
-  const text = await productTextSearch(req.query.q);
-  if (text) {
-    Object.assign(filter, text.filter);
-  }
-
-  // category — filter to one category. It's a real id the caller supplied, so a
-  // malformed one is their mistake → 400 (same rule as everywhere else).
-  if (req.query.category) {
-    if (!mongoose.Types.ObjectId.isValid(req.query.category)) {
-      return next({ status: 400, message: "Invalid category id" });
-    }
-    // Stored as a REAL ObjectId, not the text from the URL. The best-match
-    // search below runs as an aggregation, and aggregations (unlike find)
-    // don't convert text to ids: the text would quietly match nothing.
-    filter.category = new mongoose.Types.ObjectId(req.query.category);
-  }
-
-  // sort — a small whitelist, and an unexpected value never errors:
-  //   "name"   → A→Z
-  //   "newest" → newest first
-  //   anything else ("relevance", nothing, or an unknown value) → the default:
-  //     BEST MATCH when there are search words (ties: newest first), and
-  //     newest first when there aren't (no words, nothing to rank by).
-  // Every order ends with `_id` as the tie-breaker, so pages never repeat or
-  // skip a product that shares a name or a creation time.
-  const NEWEST = { createdAt: -1, _id: -1 };
-  const byFind = (sort) =>
-    Product.find(filter).sort(sort).skip(skip).limit(limit).populate("category", "name nameAr");
-
-  let productsQuery;
-  if (req.query.sort === "name") {
-    productsQuery = byFind({ name: 1, _id: 1 });
-  } else if (req.query.sort === "newest" || !text) {
-    productsQuery = byFind(NEWEST);
-  } else {
-    productsQuery = rankedPage(Product, {
-      filter,
-      score: text.score,
-      thenSort: NEWEST,
-      skip,
-      limit,
-      load: (query) => query.populate("category", "name nameAr"),
-    });
+  // The whole search (which products match, ?category=, ?sort=, best match
+  // first) lives in productSearchPage, shared with the seller's "add an
+  // existing product" search, so the two can never disagree. Approach note:
+  // a regex is the simple way to match part of a word as the user types; a
+  // MongoDB text index would scale better on a huge catalog but only matches
+  // whole words, so regex fits this MVP.
+  const result = await productSearchPage(req.query, { skip, limit });
+  if (result.problem) {
+    return next(result.problem);
   }
 
   // Same paginated shape as the browse list.
-  const [products, total] = await Promise.all([productsQuery, Product.countDocuments(filter)]);
-
-  res.json({ products, page, limit, total });
+  res.json({ products: result.products, page, limit, total: result.total });
 }
 
 // GET /api/products/featured
