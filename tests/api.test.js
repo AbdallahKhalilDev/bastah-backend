@@ -26,6 +26,7 @@ process.env.JWT_EXPIRES_IN = process.env.JWT_EXPIRES_IN || "1h";
 // rest of the suite never comes near these limits.)
 process.env.LOGIN_MAX_FAILED_ATTEMPTS = "3";
 process.env.AUTH_MAX_REQUESTS = "12";
+process.env.UPLOAD_MAX_PER_HOUR = "20";
 
 const path = require("path");
 const { execFile } = require("child_process");
@@ -6669,7 +6670,9 @@ async function main() {
     check("an invalid product id → 400", r.status === 400 && r.body?.error === "Invalid product id");
     r = await sendPhoto("POST", jarImageUrl(FAKE_ID), { token: addToken, file: phonePhoto });
     check("an unknown product → 404", r.status === 404);
-    r = await sendPhoto("POST", jarImageUrl(zaatarMix.id), { token: addToken, file: phonePhoto });
+    // (Zaatar Oil: nobody created it on record and nobody sells it, so this
+    // seller may not edit it, and the "first photo" rule of 20.5 doesn't apply.)
+    r = await sendPhoto("POST", jarImageUrl(zaatarOil.id), { token: addToken, file: phonePhoto });
     check("a product the seller may not edit → 403 (the same rule as renaming it)", r.status === 403 && r.body?.error === "You can only edit products you added");
 
     r = await req("POST", jarImageUrl(), { token: addToken, body: {} });
@@ -6772,6 +6775,85 @@ async function main() {
       "...and exactly ONE stored photo is left, the one the product shows",
       (await Image.countDocuments()) === imagesBeforeRace + 1 && served.status === 200
     );
+
+    // ============ The "first photo" rule (slice 20.5) ============
+    // Most products have no creator on record, so only an admin could give
+    // them a photo. To fill the catalog faster: while a product still shows
+    // the placeholder, ANY seller who sells it may add its FIRST photo.
+    // Replacing or removing a real photo still follows the edit rule.
+    console.log("\nThe first photo of a product (slice 20.5)");
+
+    const makeSeller = async (tag) => {
+      const user = await User.create({ name: `Photo ${tag}`, email: `photo.${tag}@test.com`, passwordHash: "x", role: "seller" });
+      const shop = await Shop.create({ owner: user._id, name: `Photo Shop ${tag}`, phone: "70" });
+      return { user, shop, token: tokenFor(user) };
+    };
+    const lampSeller = await makeSeller("lamp");
+    const lampRival = await makeSeller("rival");
+    const bystander = await makeSeller("bystander");
+    // No creator on record, still on the placeholder, sold by two sellers.
+    const lamp = await Product.create({ name: "First Photo Lamp", nameAr: "مصباح الصورة الأولى", category: category._id });
+    await Listing.create({ shop: lampSeller.shop._id, product: lamp._id, price: 20 });
+    await Listing.create({ shop: lampRival.shop._id, product: lamp._id, price: 21 });
+    const lampImageUrl = `/api/products/${lamp.id}/image`;
+
+    r = await sendPhoto("POST", lampImageUrl, { token: bystander.token, file: phonePhoto });
+    check("a seller who doesn't sell it → 403", r.status === 403);
+    r = await sendPhoto("POST", lampImageUrl, { token: lampSeller.token, file: phonePhoto });
+    const lampPhotoUrl = r.body?.product?.imageUrl;
+    check("a seller who sells it adds the FIRST photo → 200", r.status === 200 && UPLOAD_URL.test(lampPhotoUrl || ""));
+    r = await sendPhoto("POST", lampImageUrl, { token: lampSeller.token, file: seeThroughPng, filename: "x.png", type: "image/png" });
+    check("...but can't REPLACE it (that's the edit rule) → 403", r.status === 403);
+    r = await req("DELETE", lampImageUrl, { token: lampSeller.token });
+    check("...nor remove it → 403", r.status === 403);
+    r = await sendPhoto("POST", lampImageUrl, { token: lampRival.token, file: phonePhoto });
+    check("another seller who sells it: too late, it has a photo → 403", r.status === 403);
+    check("...the first photo is still the one shown", (await Product.findById(lamp._id))?.imageUrl === lampPhotoUrl);
+    r = await sendPhoto("POST", lampImageUrl, { token: adminToken, file: seeThroughPng, filename: "x.png", type: "image/png" });
+    check("an admin can still replace it → 200", r.status === 200 && r.body?.product?.imageUrl !== lampPhotoUrl);
+
+    // Two sellers adding the first photo at the same moment: one wins. The
+    // other gets 409 image_changed (it saw the placeholder, but lost the race)
+    // or 403 (it arrived after the photo was set). Either way: one photo.
+    const kettle = await Product.create({ name: "First Photo Kettle", nameAr: "غلاية الصورة الأولى", category: category._id });
+    await Listing.create({ shop: lampSeller.shop._id, product: kettle._id, price: 30 });
+    await Listing.create({ shop: lampRival.shop._id, product: kettle._id, price: 31 });
+    const imagesBeforeFirstRace = await Image.countDocuments();
+    const firstRace = await Promise.all(
+      [lampSeller, lampRival].map((s) => sendPhoto("POST", `/api/products/${kettle.id}/image`, { token: s.token, file: phonePhoto }))
+    );
+    const firstRaceWins = firstRace.filter((x) => x.status === 200).length;
+    check(
+      "2 sellers at once → exactly one 200, the other 409 image_changed or 403",
+      firstRaceWins === 1 && firstRace.every((x) => x.status === 200 || x.status === 403 || (x.status === 409 && x.body?.code === "image_changed"))
+    );
+    check("...and exactly one photo is stored", (await Image.countDocuments()) === imagesBeforeFirstRace + 1);
+
+    // ============ Upload limit (slice 20.5) ============
+    // Shrinking photos costs the server work, so one account may start at most
+    // UPLOAD_MAX_PER_HOUR uploads an hour (30 by default, 20 in these tests).
+    // Every attempt counts, even a refused one.
+    console.log("\nUpload limit per account (slice 20.5)");
+
+    const busy = await makeSeller("busy");
+    const busyProduct = await Product.create({ name: "Busy Uploads Box", nameAr: "صندوق كثير الصور", category: category._id, createdBy: busy.user._id });
+    const busyImageUrl = `/api/products/${busyProduct.id}/image`;
+    const busyCodes = [];
+    for (let i = 0; i < 20; i++) {
+      // A JSON body: no photo, so each one is a quick 400 image_required. It
+      // still counts as an upload attempt.
+      busyCodes.push((await req("POST", busyImageUrl, { token: busy.token, body: {} })).status);
+    }
+    check("(setup) 20 attempts in a row → none refused by the limit", busyCodes.every((c) => c === 400));
+    r = await req("POST", busyImageUrl, { token: busy.token, body: {} });
+    check("the 21st within the hour → 429 too_many_uploads", r.status === 429 && r.body?.code === "too_many_uploads");
+    check("...with a Retry-After header saying how long to wait", Number(r.headers.get("retry-after")) > 0);
+    r = await sendPhoto("POST", busyImageUrl, { token: busy.token, file: phonePhoto });
+    check("...a real photo is refused too while over the limit", r.status === 429);
+    r = await req("DELETE", busyImageUrl, { token: busy.token });
+    check("removing a photo isn't limited → 200", r.status === 200);
+    r = await sendPhoto("POST", `/api/products/${kettle.id}/image`, { token: adminToken, file: phonePhoto });
+    check("the limit is per account: someone else can still upload → 200", r.status === 200);
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

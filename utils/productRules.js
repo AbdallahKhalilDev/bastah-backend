@@ -18,6 +18,7 @@ const Product = require("../models/Product");
 const Listing = require("../models/Listing");
 const { getMyShopIds } = require("./sellerQueries");
 const { exactPattern } = require("./searchPattern");
+const { DEFAULT_PRODUCT_IMAGE } = require("./productImages");
 
 // Field by field. A WHITELIST: anything not listed (imageUrl, isFeatured,
 // createdBy…) is dropped by zod, so a client can never set those. The image is
@@ -87,6 +88,29 @@ async function checkCanEditProduct(product, user) {
   const myShopIds = await getMyShopIds(user.id);
   const shared = await Listing.exists({ product: product._id, shop: { $nin: myShopIds } });
   return shared ? SHARED : null;
+}
+
+// The "first photo" rule (Step 20.5, agreed 2026-12-11). Most products have
+// no creator on record (they were made before we kept one), so under the edit
+// rule only an admin could give them a photo. To fill the catalog faster, a
+// SELLER who sells the product (a listing in one of their shops, open or
+// closed) may add its FIRST photo while it still shows the "no photo yet"
+// placeholder.
+//
+// Only the first: replacing or removing a real photo changes what every other
+// shop shows, so that stays with the edit rule (checkCanEditProduct). The
+// upload itself makes sure of it: the save only happens if the product is
+// STILL on the placeholder at that moment, so two sellers racing for the first
+// photo can't both win, and nobody overwrites a photo that just arrived.
+//
+// Returns true or false. Used only by the photo UPLOAD, never by edits.
+async function mayAddFirstPhoto(product, user) {
+  if (user.role !== "seller" || product.imageUrl !== DEFAULT_PRODUCT_IMAGE) {
+    return false;
+  }
+  const myShopIds = await getMyShopIds(user.id);
+  const sellsIt = await Listing.exists({ product: product._id, shop: { $in: myShopIds } });
+  return Boolean(sellsIt);
 }
 
 // For a LIST of products a seller created: which of them are shared already?
@@ -168,6 +192,7 @@ module.exports = {
   createProductSchema,
   updateProductSchema,
   checkCanEditProduct,
+  mayAddFirstPhoto,
   sharedProductIds,
   findSameNameProduct,
   productExistsProblem,

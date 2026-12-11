@@ -28,6 +28,7 @@ const {
   createProductSchema,
   updateProductSchema,
   checkCanEditProduct,
+  mayAddFirstPhoto,
   findSameNameProduct,
   productExistsProblem,
 } = require("../utils/productRules");
@@ -277,7 +278,12 @@ async function updateProduct(req, res, next) {
 // Returns { problem } or { product }. The product comes WITH its creator
 // ("+createdBy" asks for the field the schema hides from every other read),
 // because the permission check needs it.
-async function loadEditableProduct(req) {
+//
+// `firstPhoto: true` (only the photo upload passes it) also lets in a seller
+// who may add the product's FIRST photo (mayAddFirstPhoto, Step 20.5) even
+// though the edit rule says no. When neither rule allows it, the reply is the
+// edit rule's own 403, so the message stays the familiar one.
+async function loadEditableProduct(req, { firstPhoto = false } = {}) {
   if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
     return { problem: { status: 400, message: "Invalid product id" } };
   }
@@ -286,7 +292,7 @@ async function loadEditableProduct(req) {
     return { problem: { status: 404, message: "Product not found" } };
   }
   const notAllowed = await checkCanEditProduct(product, req.user);
-  if (notAllowed) {
+  if (notAllowed && !(firstPhoto && (await mayAddFirstPhoto(product, req.user)))) {
     return { problem: notAllowed };
   }
   return { product };
@@ -322,10 +328,12 @@ async function switchProductImage(product, newUrl) {
 }
 
 // POST /api/products/:id/image   (multipart/form-data, the photo in field "image")
-// Seller or admin, with the same rule as editing the product (Step 20.4). The
-// route's receivePhoto middleware has already read the file into memory and
-// refused one over 5 MB. Here:
-//   1. the usual checks (id, exists, may change it)
+// Seller or admin, with the same rule as editing the product (Step 20.4), plus
+// the "first photo" rule: any seller who sells it may add the first photo while
+// it shows the placeholder (Step 20.5). Before this runs, the route's
+// uploadLimiter has counted the attempt, and receivePhoto has read the file
+// into memory and refused one over 5 MB. Here:
+//   1. the usual checks (id, exists, may change it, or may add the first photo)
 //   2. a photo was actually sent                         → else 400 image_required
 //   3. check, turn upright, shrink, convert to WebP      → else 400/413
 //   4. store it (Image), then point the product at it, unless someone changed
@@ -333,7 +341,7 @@ async function switchProductImage(product, newUrl) {
 //   5. delete the photo it REPLACED, if that was an upload
 // Replies { product }, like an edit.
 async function uploadProductImage(req, res, next) {
-  const { problem, product } = await loadEditableProduct(req);
+  const { problem, product } = await loadEditableProduct(req, { firstPhoto: true });
   if (problem) {
     return next(problem);
   }

@@ -16,6 +16,7 @@ const {
 } = require("../controllers/product.controller");
 const { listProductListings } = require("../controllers/listing.controller");
 const { receivePhoto } = require("../utils/images");
+const { uploadLimiter } = require("../middleware/rateLimit");
 
 const router = express.Router();
 
@@ -78,13 +79,17 @@ router.patch(
 // The product's photo (Step 20.4). Upload or replace it with POST (a form with
 // the photo in a field named "image"), remove it with DELETE. Who may do it is
 // decided in the controller, with the same rule as editing the product.
-// receivePhoto (multer) reads the uploaded file into memory and refuses one
-// over 5 MB; it runs AFTER auth, so nobody without a valid login gets to send
-// us megabytes.
+// The order matters, each step only runs if the one before let it through:
+//   auth, requireRole  → who is it, and are they a seller or admin
+//   uploadLimiter      → at most 30 uploads an hour per account (429 after)
+//   receivePhoto       → multer reads the file into memory, refuses over 5 MB
+// So nobody without a valid login, or over their limit, gets to send us
+// megabytes.
 router.post(
   "/:id/image",
   auth,
   requireRole("seller", "admin"),
+  uploadLimiter,
   receivePhoto,
   asyncHandler(uploadProductImage)
 );

@@ -89,4 +89,33 @@ const authIpLimiter = rateLimit({
     }),
 });
 
-module.exports = { failedLoginLimiter, authIpLimiter };
+// 3. Photo uploads (Step 20.5), per ACCOUNT, at most UPLOAD_MAX_PER_HOUR (30)
+//    an hour. Shrinking and converting a photo is real work for a small
+//    server, and each upload holds up to 5 MB in memory for a moment, so one
+//    account must not be able to send hundreds in a row. Storage itself can't
+//    run away (a product holds one photo, a replaced one is deleted); this
+//    protects the server's time and memory.
+//
+//    Counted per ACCOUNT, not per IP: the route runs `auth` first, so we know
+//    exactly who it is, and many people in Gaza share one IP address (mobile
+//    networks, cafés). Every attempt counts, even a refused one: an attempt
+//    costs us the work of receiving it either way.
+//
+//    Only uploads are counted. Removing a photo is cheap and never limited.
+const uploadLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: limitFromEnv("UPLOAD_MAX_PER_HOUR", 30),
+  // The counter's name: the account id from the login token. No IP involved,
+  // so ipKeyGenerator isn't needed here.
+  keyGenerator: (req) => `upload|${req.user.id}`,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+  handler: (req, res, next) =>
+    next({
+      status: 429,
+      message: "Too many photo uploads. Please wait a while and try again.",
+      code: "too_many_uploads",
+    }),
+});
+
+module.exports = { failedLoginLimiter, authIpLimiter, uploadLimiter };
