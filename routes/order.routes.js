@@ -5,6 +5,7 @@ const requireRole = require("../middleware/requireRole");
 const {
   createOrder,
   listMyOrders,
+  getMyOrderReport,
   listIncomingOrders,
   getOrder,
   updateOrderStatus,
@@ -37,6 +38,12 @@ router.get(
   requireRole("seller", "admin"),
   asyncHandler(listIncomingOrders)
 );
+
+// My report for a period (?from=&to=, Gaza days): what I ordered, the total of
+// my completed orders, and where I bought. Customers only.
+//
+// ⚠ ROUTE ORDER: above `GET /:id` for the same reason as /incoming.
+router.get("/report", auth, requireRole("customer"), asyncHandler(getMyOrderReport));
 
 // One order in detail.
 //

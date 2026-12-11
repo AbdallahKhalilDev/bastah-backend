@@ -7174,6 +7174,80 @@ async function main() {
       r.status === 200 && r.body?.orders?.placed === 0 && r.body.completed?.averageOrder === 0 && r.body.products?.length === 0 &&
         r.body.deliveryAreas?.length === 0 && JSON.stringify(r.body.customers) === JSON.stringify({ total: 0, returning: 0 }) && r.body.timeline?.length === 10
     );
+    // ============ Customer report (slice 20.8) ============
+    // The same report, about MY orders as a customer: what I ordered, from
+    // which shops, and the total of my completed orders. It reuses the orders
+    // written for the seller report above (March 2025).
+    console.log("\nGET /api/orders/report (customer report, slice 20.8)");
+
+    const myReportUrl = (query) => `/api/orders/report?${query}`;
+    const rc1Token = tokenFor(rc1);
+
+    r = await req("GET", myReportUrl(MARCH));
+    check("no token → 401", r.status === 401);
+    r = await req("GET", myReportUrl(MARCH), { token: repSellerToken });
+    check("a seller → 403", r.status === 403);
+    r = await req("GET", myReportUrl(MARCH), { token: adminToken });
+    check("an admin → 403", r.status === 403);
+
+    // Customer 1, Mar 1–11: two orders at shop A plus one on the 11th, one at
+    // shop B, and one at ANOTHER seller's shop (a customer's report covers
+    // every shop they bought from).
+    r = await req("GET", myReportUrl("from=2025-03-01&to=2025-03-11"), { token: rc1Token });
+    const myRep = r.body || {};
+    check("→ 200, not read as an order id called 'report'", r.status === 200);
+    check("period as in every report", myRep.period?.from === "2025-03-01" && myRep.period.to === "2025-03-11" && myRep.period.groupBy === "day");
+    check("generatedAt is there", typeof myRep.generatedAt === "string");
+    check(
+      "only MY orders: 5 (other customers' orders at the same shops don't count)",
+      myRep.orders?.placed === 5 && myRep.orders.byStatus?.completed === 5 && myRep.orders.pickup === 3 && myRep.orders.delivery === 2
+    );
+    check(
+      "the total of my completed orders: items 585.3 + delivery 15 = 600.3, average 120.06",
+      JSON.stringify(myRep.completed) === JSON.stringify({ orders: 5, itemsValue: 585.3, deliveryFees: 15, total: 600.3, averageOrder: 120.06 })
+    );
+    check("nothing cancelled", JSON.stringify(myRep.cancelled) === JSON.stringify({ byCustomer: 0, bySeller: 0, byAdmin: 0, unknown: 0 }));
+    check(
+      "timeline: the 2nd has two orders from two shops",
+      myRep.timeline?.length === 11 && JSON.stringify(myRep.timeline[1]) === JSON.stringify({ date: "2025-03-02", placed: 2, completed: 2, completedTotal: 515.5 })
+    );
+    // The newest rice order in THIS period is the one on the 11th, which still
+    // says "Report Rice", so that's the name shown.
+    check(
+      "the products I bought, most value first (each with its newest name)",
+      JSON.stringify((myRep.products || []).map((p) => [p.productName, p.quantity, p.value])) ===
+        JSON.stringify([["Report Rice", 18, 580.5], ["Report Oil", 1, 4.5], ["Report Sugar", 3, 0.3]])
+    );
+    check(
+      "shops: where I bought, sorted by total (B before A, though A had more orders)",
+      JSON.stringify((myRep.shops || []).map((s) => [s.shop?.name, s.orders, s.completedTotal])) ===
+        JSON.stringify([["Report Rival Shop", 1, 500], ["Report Shop B", 1, 50.3], ["Report Shop A", 3, 50]])
+    );
+    check("...each shop with its id", myRep.shops?.[0]?.shop?._id === repOtherShop.id && Object.keys(myRep.shops[0].shop).sort().join() === "_id,name");
+    check(
+      "no seller-only parts (no delivery areas, no customer counts, no shop)",
+      !("deliveryAreas" in myRep) && !("customers" in myRep) && !("shop" in myRep)
+    );
+
+    // Customer 2: nothing completed. Shops still show up (with 0), most
+    // orders first when the totals tie.
+    r = await req("GET", myReportUrl(MARCH), { token: tokenFor(rc2) });
+    check(
+      "a customer whose orders were cancelled or are still open",
+      r.body?.orders?.placed === 3 && JSON.stringify(r.body.cancelled) === JSON.stringify({ byCustomer: 1, bySeller: 1, byAdmin: 0, unknown: 0 }) &&
+        r.body.completed?.total === 0 && r.body.completed.averageOrder === 0 && r.body.products?.length === 0
+    );
+    check(
+      "...shops with no completed order still listed, ties by number of orders",
+      JSON.stringify((r.body?.shops || []).map((s) => [s.shop?.name, s.orders, s.completedTotal])) ===
+        JSON.stringify([["Report Shop A", 2, 0], ["Report Shop B", 1, 0]])
+    );
+    r = await req("GET", myReportUrl(MARCH), { token: customerToken });
+    check("a customer with no orders in the period → an empty report", r.status === 200 && r.body?.orders?.placed === 0 && r.body.shops?.length === 0);
+    r = await req("GET", "/api/orders/report", { token: rc1Token });
+    check("no dates → this month so far", r.status === 200 && r.body?.period?.to === gazaToday);
+    r = await req("GET", myReportUrl("from=2025-03-10&to=2025-03-01"), { token: rc1Token });
+    check("a bad period → 400 invalid_period", r.status === 400 && r.body?.code === "invalid_period");
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

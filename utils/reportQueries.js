@@ -17,6 +17,7 @@
 // the two can show different numbers for the same days. That's on purpose.
 const Order = require("../models/Order");
 const Area = require("../models/Area");
+const Shop = require("../models/Shop");
 const { ORDER_STATUSES, money } = require("./orderQueries");
 const { GAZA_TZ, startOfGazaDate, gazaDateText } = require("./gazaTime");
 
@@ -27,6 +28,8 @@ const MAX_PERIOD_DAYS = 366;
 const MAX_DAILY_DAYS = 62;
 // The products list is cut off here, so a big shop's report stays printable.
 const MAX_REPORT_PRODUCTS = 100;
+// The same for the list of shops (the customer's "where I buy" list).
+const MAX_REPORT_SHOPS = 20;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -337,9 +340,40 @@ async function customerCounts(match) {
   return { total: row ? row.total : 0, returning: row ? row.returning : 0 };
 }
 
+// The shops in the period, with how many orders each got and the total of its
+// completed orders, biggest total first. For a customer: "where I buy most".
+//
+// Every order counts in `orders`, cancelled ones too, like `orders.placed`;
+// only the money is limited to completed orders. When totals tie (a customer
+// whose orders were all cancelled: every total is 0), more orders come first.
+async function shopTotals(match) {
+  const rows = await Order.aggregate([
+    { $match: match },
+    {
+      $group: {
+        _id: "$shop",
+        orders: { $sum: 1 },
+        completedTotal: { $sum: { $cond: [{ $eq: ["$status", "completed"] }, "$total", 0] } },
+      },
+    },
+    { $sort: { completedTotal: -1, orders: -1, _id: 1 } },
+    { $limit: MAX_REPORT_SHOPS },
+  ]);
+
+  // The shops' CURRENT names, in one query. A closed or locked shop is still
+  // named: these orders really were placed there.
+  const shops = await Shop.find({ _id: { $in: rows.map((row) => row._id) } }).select("name");
+  const shopById = new Map(shops.map((shop) => [shop._id.toString(), shop]));
+  return rows.map((row) => ({
+    shop: shopById.get(String(row._id)) || { _id: row._id },
+    orders: row.orders,
+    completedTotal: money(row.completedTotal),
+  }));
+}
+
 // The parts that only SOME reports have, by name. A report asks for the ones
-// it needs (the seller report: deliveryAreas + customers).
-const EXTRA_PARTS = { deliveryAreas, customers: customerCounts };
+// it needs (seller: deliveryAreas + customers; customer: shops).
+const EXTRA_PARTS = { deliveryAreas, customers: customerCounts, shops: shopTotals };
 
 // --- What the report endpoints call -----------------------------------------
 // `filter` says WHOSE orders, `parsed` is what parsePeriod returned, `extras`
@@ -371,4 +405,5 @@ module.exports = {
   MAX_PERIOD_DAYS,
   MAX_DAILY_DAYS,
   MAX_REPORT_PRODUCTS,
+  MAX_REPORT_SHOPS,
 };

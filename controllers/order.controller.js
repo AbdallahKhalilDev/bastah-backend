@@ -21,6 +21,7 @@ const {
   resolveDeliveryFee,
 } = require("../utils/orderQueries");
 const { shopFilter } = require("../utils/sellerQueries");
+const { parsePeriod, buildOrderReport } = require("../utils/reportQueries");
 const {
   notifyOrdersPlaced,
   notifyOrderStatusChanged,
@@ -385,6 +386,30 @@ async function listMyOrders(req, res, next) {
   });
 }
 
+// GET /api/orders/report?from=YYYY-MM-DD&to=YYYY-MM-DD
+// Customer only. A report of MY orders over a period: what I ordered, the
+// total of my completed orders, and the shops I bought from (the "shops"
+// part). The same builder as the seller's report (utils/reportQueries.js), so
+// the two always count alike, but without the seller-only parts (delivery
+// areas, customer counts).
+//
+// Like "my orders", it's scoped to the id from the token: there is no way to
+// ask for someone else's report.
+async function getMyOrderReport(req, res, next) {
+  const parsed = parsePeriod(req.query);
+  if (parsed.problem) {
+    return next(parsed.problem);
+  }
+
+  // The id from the token is TEXT. The report uses aggregate(), which doesn't
+  // turn text into an ObjectId the way find() does (the same lesson as
+  // shopFilter), so we convert it here.
+  const filter = { customer: new mongoose.Types.ObjectId(req.user.id) };
+  const report = await buildOrderReport(filter, parsed, ["shops"]);
+
+  res.json({ period: parsed.period, generatedAt: new Date(), ...report });
+}
+
 // GET /api/orders/:id
 // Protected: `auth` only, with NO requireRole — because three different kinds
 // of user may legitimately read one order, and the rule depends on the ORDER,
@@ -579,6 +604,7 @@ async function updateOrderStatus(req, res, next) {
 module.exports = {
   createOrder,
   listMyOrders,
+  getMyOrderReport,
   listIncomingOrders,
   getOrder,
   updateOrderStatus,
