@@ -1,7 +1,14 @@
 const mongoose = require("mongoose");
 const { z } = require("zod");
 const Shop = require("../models/Shop");
+const Image = require("../models/Image");
 const homeQueries = require("../utils/homeQueries");
+const {
+  PHOTO_REQUIRED,
+  processImage,
+  uploadedImageUrl,
+  deleteUploadedImage,
+} = require("../utils/images");
 
 // --- Input validation ---------------------------------------------------
 // The rules for a shop's fields (createShopSchema, updateShopSchema) and the
@@ -284,6 +291,119 @@ async function updateDeliveryZones(req, res, next) {
   res.json({ shop: populated });
 }
 
+// --- The shop's logo (Step 20.6) -----------------------------------------
+// The same upload pipeline as product photos (utils/images.js), with the
+// shop's own rules: only its OWNER or an admin, and a seller can't put up a new
+// logo while an admin has the shop LOCKED.
+
+// The first checks of every logo change: 400 bad id → 404 → 403 not yours.
+// Unlike the public reads, a closed or locked shop is still found: its owner
+// manages it from the dashboard.
+async function loadShopForLogo(req) {
+  if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    return { problem: { status: 400, message: "Invalid shop id" } };
+  }
+  const shop = await Shop.findById(req.params.id);
+  if (!shop) {
+    return { problem: { status: 404, message: "Shop not found" } };
+  }
+  if (req.user.role !== "admin" && shop.owner.toString() !== req.user.id) {
+    return { problem: { status: 403, message: "Forbidden" } };
+  }
+  return { shop };
+}
+
+// Switches the shop's logo from the one we READ to `newUrl` (null = no logo),
+// only if nobody changed it in between, exactly like switchProductImage in
+// product.controller.js. null in a filter matches both null and "not stored at
+// all" (shops made before logoUrl had a default). Returns the updated shop, or
+// null when someone else got there first.
+//
+// The reply leaves out WHICH admin locked the shop, like the seller's own shop
+// list (GET /api/seller/shops): the reason is for the seller, the admin's id
+// is internal.
+async function switchShopLogo(shop, newUrl) {
+  return Shop.findOneAndUpdate(
+    { _id: shop._id, logoUrl: shop.logoUrl ?? null },
+    { $set: { logoUrl: newUrl } },
+    { new: true }
+  ).select("-lock.lockedBy");
+}
+
+const LOGO_CHANGED = {
+  status: 409,
+  code: "image_changed",
+  message: "The logo was just changed by someone else. Refresh and try again",
+};
+
+// POST /api/shops/:id/logo   (multipart/form-data, the logo in field "image")
+// The shop's owner or an admin. Before this runs, the route's uploadLimiter
+// has counted the attempt (the same 30 an hour as product photos: one counter
+// per account), and receivePhoto has read the file and refused one over 5 MB.
+// Order: 400 id → 404 → 403 not yours → 403 shop_locked → 400 image_required →
+// 400/413 not a usable photo → 409 image_changed. Replies { shop }.
+async function uploadShopLogo(req, res, next) {
+  const { problem, shop } = await loadShopForLogo(req);
+  if (problem) {
+    return next(problem);
+  }
+
+  // A locked shop's SELLER can't put up a new logo: the logo may be the very
+  // reason an admin closed the shop. (Same rule and message as a review reply.)
+  if (shop.lock && req.user.role !== "admin") {
+    return next({
+      status: 403,
+      code: "shop_locked",
+      message: `This shop was closed by an admin: ${shop.lock.reason}`,
+    });
+  }
+  if (!req.file) {
+    return next(PHOTO_REQUIRED);
+  }
+
+  // 400×400, see-through parts kept (PURPOSES.shopLogo in utils/images.js).
+  const processed = await processImage(req.file.buffer, "shopLogo");
+  if (processed.problem) {
+    return next(processed.problem);
+  }
+
+  const image = await Image.create({ ...processed.image, purpose: "shopLogo", uploadedBy: req.user.id });
+  const updated = await switchShopLogo(shop, uploadedImageUrl(image._id));
+  if (!updated) {
+    await Image.deleteOne({ _id: image._id });
+    return next(LOGO_CHANGED);
+  }
+
+  // The logo it REPLACED, if that was an upload. An old outside address
+  // (stored before logos had to be uploaded) is simply dropped.
+  await deleteUploadedImage(shop.logoUrl);
+  res.json({ shop: updated });
+}
+
+// DELETE /api/shops/:id/logo
+// The shop's owner or an admin, ALSO while the shop is locked: taking a logo
+// down is always allowed. Sets logoUrl back to null and deletes the stored
+// logo. No logo already → 200 with nothing to do.
+async function removeShopLogo(req, res, next) {
+  const { problem, shop } = await loadShopForLogo(req);
+  if (problem) {
+    return next(problem);
+  }
+
+  if (!shop.logoUrl) {
+    const unchanged = await Shop.findById(shop._id).select("-lock.lockedBy");
+    return res.json({ shop: unchanged });
+  }
+
+  const updated = await switchShopLogo(shop, null);
+  if (!updated) {
+    return next(LOGO_CHANGED);
+  }
+
+  await deleteUploadedImage(shop.logoUrl);
+  res.json({ shop: updated });
+}
+
 module.exports = {
   listShops,
   getShop,
@@ -291,4 +411,6 @@ module.exports = {
   updateShop,
   getTopStores,
   updateDeliveryZones,
+  uploadShopLogo,
+  removeShopLogo,
 };

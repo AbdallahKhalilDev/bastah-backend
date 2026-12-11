@@ -9,6 +9,8 @@ const {
   updateShop,
   getTopStores,
   updateDeliveryZones,
+  uploadShopLogo,
+  removeShopLogo,
 } = require("../controllers/shop.controller");
 const {
   createListing,
@@ -20,6 +22,8 @@ const {
   getMyReview,
 } = require("../controllers/review.controller");
 const { listShopOffers } = require("../controllers/offer.controller");
+const { receivePhoto } = require("../utils/images");
+const { uploadLimiter } = require("../middleware/rateLimit");
 
 const router = express.Router();
 
@@ -107,6 +111,27 @@ router.post(
   auth,
   requireRole("customer"),
   asyncHandler(createReview)
+);
+
+// The shop's logo (Step 20.6): upload or replace it with POST (a form with the
+// logo in a field named "image"), remove it with DELETE. The owner-or-admin
+// rule and the lock rule are checked inside the controller, which needs the
+// shop loaded. The upload runs the same chain as a product photo:
+// auth → requireRole → uploadLimiter (30 an hour per account) → receivePhoto
+// (multer, max 5 MB) → the controller.
+router.post(
+  "/:id/logo",
+  auth,
+  requireRole("seller", "admin"),
+  uploadLimiter,
+  receivePhoto,
+  asyncHandler(uploadShopLogo)
+);
+router.delete(
+  "/:id/logo",
+  auth,
+  requireRole("seller", "admin"),
+  asyncHandler(removeShopLogo)
 );
 
 module.exports = router;

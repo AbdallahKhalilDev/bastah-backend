@@ -6854,6 +6854,116 @@ async function main() {
     check("removing a photo isn't limited → 200", r.status === 200);
     r = await sendPhoto("POST", `/api/products/${kettle.id}/image`, { token: adminToken, file: phonePhoto });
     check("the limit is per account: someone else can still upload → 200", r.status === 200);
+
+    // ============ Shop logos (slice 20.6) ============
+    // The same upload pipeline as product photos, but 400×400 with
+    // see-through parts KEPT (logos are often cut-out shapes). Only the shop's
+    // owner or an admin may set it, and a logo is now set ONLY by uploading:
+    // a logoUrl sent in a shop's details is ignored.
+    console.log("\nPOST/DELETE /api/shops/:id/logo (shop logos, slice 20.6)");
+
+    const logoOwner = await makeSeller("logo");
+    const logoOther = await makeSeller("logo-other");
+    const logoUrlFor = (id = logoOwner.shop.id) => `/api/shops/${id}/logo`;
+    // A see-through square with a solid blue box in the middle.
+    const cutOutLogo = await sharp({ create: { width: 300, height: 300, channels: 4, background: { r: 0, g: 0, b: 0, alpha: 0 } } })
+      .composite([{ input: { create: { width: 100, height: 100, channels: 4, background: { r: 0, g: 0, b: 255, alpha: 1 } } }, left: 100, top: 100 }])
+      .png()
+      .toBuffer();
+    // How see-through one pixel is: 0 = fully see-through, 255 = solid.
+    const alphaAt = async (bytes, x, y) => {
+      try {
+        const { data, info } = await sharp(bytes).ensureAlpha().raw().toBuffer({ resolveWithObject: true });
+        return data[(y * info.width + x) * info.channels + 3];
+      } catch {
+        return -1;
+      }
+    };
+    const imagesBeforeLogos = await Image.countDocuments();
+
+    r = await sendPhoto("POST", logoUrlFor(), { file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("no token → 401", r.status === 401);
+    r = await sendPhoto("POST", logoUrlFor(), { token: customerToken, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("a customer → 403", r.status === 403);
+    r = await sendPhoto("POST", logoUrlFor("abc"), { token: logoOwner.token, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("an invalid shop id → 400", r.status === 400 && r.body?.error === "Invalid shop id");
+    r = await sendPhoto("POST", logoUrlFor(FAKE_ID), { token: logoOwner.token, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("an unknown shop → 404", r.status === 404 && r.body?.error === "Shop not found");
+    r = await sendPhoto("POST", logoUrlFor(), { token: logoOther.token, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("another seller's shop → 403", r.status === 403);
+    r = await req("POST", logoUrlFor(), { token: logoOwner.token, body: {} });
+    check("no logo sent → 400 image_required", r.status === 400 && r.body?.code === "image_required");
+    r = await sendPhoto("POST", logoUrlFor(), { token: logoOwner.token, file: Buffer.from("not a logo"), filename: "logo.png", type: "image/png" });
+    check("not an image → 400 invalid_image", r.status === 400 && r.body?.code === "invalid_image");
+    check("...nothing stored by any of those", (await Image.countDocuments()) === imagesBeforeLogos);
+
+    r = await sendPhoto("POST", logoUrlFor(), { token: logoOwner.token, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    const firstLogoUrl = r.body?.shop?.logoUrl;
+    check("the owner uploads a logo → 200, logoUrl is an /images/uploads/ path", r.status === 200 && UPLOAD_URL.test(firstLogoUrl || ""));
+    served = await fetchImage(firstLogoUrl);
+    servedMeta = await imageMeta(served.bytes);
+    check("...served as a 400×400 WebP", served.status === 200 && servedMeta.format === "webp" && servedMeta.width === 400 && servedMeta.height === 400);
+    check(
+      "...that stays see-through around the shape (unlike a product photo)",
+      servedMeta.hasAlpha === true && (await alphaAt(served.bytes, 5, 5)) === 0 && (await alphaAt(served.bytes, 200, 200)) === 255
+    );
+
+    r = await req("GET", `/api/shops/${logoOwner.shop.id}`);
+    check("the public shop page shows the logo", r.body?.shop?.logoUrl === firstLogoUrl);
+    r = await req("GET", `/api/search?type=shops&q=${encodeURIComponent("Photo Shop logo")}`);
+    check("...so do search results", r.body?.results?.find((s) => s._id === logoOwner.shop.id)?.logoUrl === firstLogoUrl);
+
+    r = await sendPhoto("POST", logoUrlFor(), { token: logoOwner.token, file: phonePhoto });
+    const secondLogoUrl = r.body?.shop?.logoUrl;
+    check("uploading again → 200, a NEW address", r.status === 200 && UPLOAD_URL.test(secondLogoUrl || "") && secondLogoUrl !== firstLogoUrl);
+    served = await fetchImage(firstLogoUrl);
+    check("...the old logo is deleted", served.status === 404 && (await Image.countDocuments()) === imagesBeforeLogos + 1);
+
+    // A logo is set ONLY by uploading. A logoUrl in a shop's details used to be
+    // stored as typed (any outside address); now it's silently dropped.
+    r = await req("PATCH", `/api/shops/${logoOwner.shop.id}`, {
+      token: logoOwner.token,
+      body: { description: "Logo test", logoUrl: "https://evil.example/logo.png" },
+    });
+    check("PATCH /api/shops/:id ignores logoUrl (other changes still save)", r.status === 200 && r.body?.shop?.logoUrl === secondLogoUrl && r.body.shop.description === "Logo test");
+    r = await req("POST", "/api/shops", { token: logoOwner.token, body: { name: "Logo Second", phone: "71", logoUrl: "https://evil.example/logo.png" } });
+    check("POST /api/shops ignores logoUrl → no logo", r.status === 201 && r.body?.shop?.logoUrl === null);
+    r = await req("POST", "/api/auth/seller/register", {
+      body: { name: "Logo Signup", email: "logo.signup@test.com", password: "secret123", phone: "0599111555", shop: { name: "Logo Signup Shop", logoUrl: "https://evil.example/logo.png" } },
+    });
+    check("seller sign-up ignores logoUrl too → no logo", r.status === 201 && r.body?.shop?.logoUrl === null);
+
+    // A shop an admin LOCKED: the seller can't put up a new logo (it may be the
+    // very reason for the lock), but may take theirs down. An admin can do both.
+    r = await req("PATCH", `/api/admin/shops/${logoOwner.shop.id}/lock`, { token: adminToken, body: { locked: true, reason: "Logo check" } });
+    check("(setup) an admin locks the shop", r.status === 200);
+    r = await sendPhoto("POST", logoUrlFor(), { token: logoOwner.token, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("locked: the seller can't upload a logo → 403 shop_locked", r.status === 403 && r.body?.code === "shop_locked");
+    check("...the reply doesn't name the admin who locked it", r.status === 403 && !JSON.stringify(r.body).includes(admin._id.toString()));
+    r = await req("DELETE", logoUrlFor(), { token: logoOwner.token });
+    check("locked: the seller can still remove the logo → 200, logoUrl null", r.status === 200 && r.body?.shop?.logoUrl === null);
+    check("...the reply doesn't show which admin locked it", r.status === 200 && r.body?.shop?.lock?.reason === "Logo check" && r.body.shop.lock.lockedBy === undefined);
+    served = await fetchImage(secondLogoUrl);
+    check("...and the stored logo is deleted", served.status === 404 && (await Image.countDocuments()) === imagesBeforeLogos);
+    r = await req("DELETE", logoUrlFor(), { token: logoOwner.token });
+    check("removing again → 200, nothing to do", r.status === 200 && r.body?.shop?.logoUrl === null);
+    r = await sendPhoto("POST", logoUrlFor(), { token: adminToken, file: cutOutLogo, filename: "logo.png", type: "image/png" });
+    check("locked: an admin can still upload a logo → 200", r.status === 200 && UPLOAD_URL.test(r.body?.shop?.logoUrl || ""));
+    r = await req("DELETE", logoUrlFor(), { token: adminToken });
+    check("...and remove it → 200", r.status === 200 && r.body?.shop?.logoUrl === null);
+
+    // Two logo uploads for one shop at the same moment: one photo is left.
+    const imagesBeforeLogoRace = await Image.countDocuments();
+    const logoRace = await Promise.all(
+      [1, 2].map(() => sendPhoto("POST", logoUrlFor(logoOther.shop.id), { token: logoOther.token, file: cutOutLogo, filename: "logo.png", type: "image/png" }))
+    );
+    check(
+      "2 logo uploads at once → each 200 or 409 image_changed",
+      logoRace.some((x) => x.status === 200) && logoRace.every((x) => x.status === 200 || (x.status === 409 && x.body?.code === "image_changed"))
+    );
+    const otherAfterRace = await Shop.findById(logoOther.shop._id);
+    served = await fetchImage(otherAfterRace?.logoUrl);
+    check("...and exactly one logo is stored, the one the shop shows", (await Image.countDocuments()) === imagesBeforeLogoRace + 1 && served.status === 200);
   } finally {
     console.error = originalError;
     if (failed > 0 && errorLog.length) {

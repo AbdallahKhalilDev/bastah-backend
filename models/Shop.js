@@ -126,9 +126,15 @@ const shopSchema = new mongoose.Schema(
       type: String,
       trim: true,
     },
+    // The shop's logo: the RELATIVE address of an uploaded photo
+    // ("/images/uploads/<id>.webp", Step 20.6), or null = no logo yet (the
+    // apps then show the shop's first letter or an icon). Set ONLY through
+    // POST /api/shops/:id/logo. It's kept out of the shop field whitelist,
+    // so a client can't put an outside address here.
     logoUrl: {
       type: String,
       trim: true,
+      default: null,
     },
     // Which category this shop mainly belongs to. Another reference, this time to
     // a Category. Optional, and default null means "no category chosen yet."

@@ -88,7 +88,9 @@ async function checkDeliveryZones(zones, currentAreaIds = new Set()) {
 
 // Field by field. This is a WHITELIST: zod drops any key that isn't listed, so a
 // client that sends owner / isVerified / ratingAvg / ratingCount can never get
-// them into the database. `owner` always comes from the login token.
+// them into the database. `owner` always comes from the login token. `logoUrl`
+// isn't listed either (since Step 20.6): a logo is set only by uploading one
+// (POST /api/shops/:id/logo), so it's always an address we control.
 //
 // `.trim()` runs first, so "  Abu Ali Store  " becomes "Abu Ali Store" and a name
 // of only spaces counts as empty. Every text field has a maximum length, so
@@ -114,7 +116,6 @@ const shopFields = {
     .trim()
     .max(1000, "Description is too long (max 1000 characters)")
     .optional(),
-  logoUrl: z.string().trim().max(500, "Logo URL is too long").optional(),
   category: z.string().optional(),
 };
 
